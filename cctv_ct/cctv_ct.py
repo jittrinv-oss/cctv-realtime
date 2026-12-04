@@ -394,7 +394,7 @@ from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QShort
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
                                QListWidget, QAbstractItemView, QLineEdit, QComboBox, QGroupBox, QFrame,
-                               QSizePolicy)
+                               QSizePolicy, QTabWidget, QProgressBar)
 
 C_G, C_R, C_O, C_B, C_GR, C_N = "#2E7D32", "#C62828", "#EF6C00", "#1565C0", "#616161", "#1F3864"
 
@@ -416,14 +416,19 @@ def bgr_to_pixmap(img):
 class VideoLabel(QLabel):
     def __init__(self, app):
         super().__init__(); self.app = app
-        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.setStyleSheet("background:black")
+        self.setAlignment(Qt.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.setText("รอสัญญาณภาพ CCTV")
+        self.setStyleSheet("background:#10212b;color:#b7cbd3;border-radius:9px;font-size:19px")
 
     def _norm(self, ev):
-        v = self.app.e.view
-        if v is None: return None
-        H, W = v.shape[:2]; p = ev.position()
-        return min(1.0, max(0.0, p.x() / W)), min(1.0, max(0.0, p.y() / H))
+        pix = self.pixmap()
+        if pix is None or pix.isNull(): return None
+        w, h = pix.width(), pix.height()
+        x = (ev.position().x() - (self.width() - w) / 2) / w
+        y = (ev.position().y() - (self.height() - h) / 2) / h
+        if not self.app.drag and not (0 <= x <= 1 and 0 <= y <= 1): return None
+        return min(1, max(0, x)), min(1, max(0, y))
 
     def mousePressEvent(self, ev):
         if self.app.setup and ev.button() == Qt.LeftButton:
@@ -490,6 +495,7 @@ class ExportDialog(QDialog):
         if missing: t += f"\n(ไม่มีข้อมูล: {', '.join(missing)})"
         self.msg.setStyleSheet(f"color:{C_G};font-size:14px"); self.msg.setText(t)
         self.app.msg.setText(t.split("\n")[0])
+        self.app.msg.show()
 
 
 # ------------------------------------------------------------------ กราฟ Motion (ROI SETUP)
@@ -685,29 +691,80 @@ class App(QWidget):
     def __init__(self, eng):
         super().__init__(); self.e = eng; self.setup = None; self.drag = None
         self.setWindowTitle("CCTV Cycle Time v1.4 (PySide6)")
-        L = QVBoxLayout(self); L.setContentsMargins(0, 0, 0, 0); L.setSpacing(4)
-        self.status = QLabel(); self.status.setMinimumHeight(44); L.addWidget(self.status)
-        body = QHBoxLayout(); body.setContentsMargins(6, 0, 6, 0); L.addLayout(body, 1)
-        self.video = VideoLabel(self); body.addWidget(self.video, 0, Qt.AlignTop)
-        right = QVBoxLayout(); body.addLayout(right, 1)
+        self.setObjectName("dashboard")
+        self.setStyleSheet("""
+            QWidget#dashboard { background:#edf2f5; color:#172e39; }
+            QFrame#controls, QTabWidget::pane { background:white; border:1px solid #cbd7de; border-radius:9px; }
+            QTabBar::tab { padding:7px 16px; color:#445963; background:#dde6eb; }
+            QTabBar::tab:selected { background:white; color:#00695e; border-bottom:3px solid #008575; }
+            QTableWidget { background:white; color:#203944; alternate-background-color:#f3f7f8; border:0; }
+            QHeaderView::section { background:#e8eff2; color:#324c59; padding:5px; border:0; }
+        """)
+        L = QVBoxLayout(self)
+        L.setContentsMargins(14, 10, 14, 10)
+        L.setSpacing(9)
+        header = QHBoxLayout()
+        title = QLabel("CCTV  /  Cycle Time")
+        title.setStyleSheet("color:#173746;font-size:21px;font-weight:bold")
+        header.addWidget(title)
+        header.addStretch()
+        self.status = QLabel()
+        header.addWidget(self.status)
+        L.addLayout(header)
+        self.video = VideoLabel(self)
+        L.addWidget(self.video, 3)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        L.addLayout(body, 2)
+        controls = QFrame()
+        controls.setObjectName("controls")
+        body.addWidget(controls, 2)
+        panel = QVBoxLayout(controls)
+        heading = QLabel("ควบคุมการทำงาน")
+        heading.setStyleSheet("font-size:17px;font-weight:bold;color:#173746")
+        panel.addWidget(heading)
         g = QGridLayout()
-        for i, (txt, col, fn) in enumerate((("▶ START", C_G, self.e.user_start),
-                                            ("❚❚ PAUSE", C_R, self.e.user_pause),
-                                            ("RESET", C_GR, self.e.user_reset),
-                                            ("EXPORT", C_B, lambda: ExportDialog(self).exec()),
-                                            ("ROI SETUP", C_O, self.open_setup))):
-            g.addWidget(btn(txt, col, fn, 18, 60), i // 2, i % 2)
-        right.addLayout(g)
+        g.setSpacing(7)
+        panel.addLayout(g)
+        actions = [
+            ("เริ่มนับ", "#146B43", self.e.user_start),
+            ("พักการนับ", "#995000", self.e.user_pause),
+            ("รีเซ็ต", "#AC3441", self.e.user_reset),
+            ("ส่งออก CSV", "#205DA1", lambda: ExportDialog(self).exec()),
+            ("ตั้งค่าพื้นที่ตรวจจับ (ROI)", "#70469A", self.open_setup),
+        ]
+        for i, (label, color, callback) in enumerate(actions):
+            button = btn(label, color, callback, 15, 36)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(button.styleSheet() +
+                "QPushButton:hover{border:2px solid #a5cdd1} QPushButton:focus{border:2px solid #66c9bb}")
+            g.addWidget(button, i // 2, i % 2, 1, 2 if i == 4 else 1)
+        panel.addStretch()
+        tabs = QTabWidget()
+        body.addWidget(tabs, 5)
+        self.chart = QTableWidget(0, 2)
+        self.chart.setHorizontalHeaderLabels(["สถานี", "เวลารอบเฉลี่ย (วินาที)"])
+        self.chart.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.chart.verticalHeader().hide()
+        self.chart.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.chart.setSelectionMode(QAbstractItemView.NoSelection)
+        self.chart.setStyleSheet("QProgressBar{background:#eef2f6;border:0;text-align:center;color:#102033} QProgressBar::chunk{background:#80bfff}")
+        tabs.addTab(self.chart, "กราฟเวลารอบ")
+
         self.tv = QTableWidget(0, len(self.COLS))
         self.tv.setHorizontalHeaderLabels([h for _, h in self.COLS])
         self.tv.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tv.verticalHeader().setVisible(False); self.tv.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tv.setSelectionMode(QAbstractItemView.NoSelection)
-        self.tv.setStyleSheet("QTableWidget{font-size:16px}QHeaderView::section{background:%s;color:white;"
-                              "font-weight:bold;font-size:14px;padding:4px}" % C_N)
+        for table in (self.tv, self.chart):
+            table.setShowGrid(False)
+            table.setAlternatingRowColors(True)
         self.tv.verticalHeader().setDefaultSectionSize(34)
-        right.addWidget(self.tv, 1)
-        self.msg = QLabel(""); self.msg.setStyleSheet("font-size:14px;padding:2px 8px"); L.addWidget(self.msg)
+        tabs.addTab(self.tv, "ตารางข้อมูล")
+        self.msg = QLabel("")
+        self.msg.setStyleSheet("color:#007668;font-size:14px")
+        self.msg.hide()
+        panel.addWidget(self.msg)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.close)
         self.t_draw = QTimer(self); self.t_draw.timeout.connect(self.draw)
         self.t_draw.start(int(1000 / CFG.get("view_fps", 8)))
@@ -744,26 +801,40 @@ class App(QWidget):
             cv2.rectangle(v, (int(x0 * W), int(y0 * H)), (int(x1 * W), int(y1 * H)), (255, 0, 255), 2)
         if e.mouse_moving:
             cv2.putText(v, "MOUSE MOVING", (8, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
-        self.video.setFixedSize(W, H)
-        self.video.setPixmap(bgr_to_pixmap(v))                     # แสดงจาก RAM เท่านั้น
+        self.video.setPixmap(bgr_to_pixmap(v).scaled(self.video.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))                     # แสดงจาก RAM เท่านั้น
 
     def _status(self, text, color):
-        self.status.setText("  " + text)
-        self.status.setStyleSheet(f"background:{color};color:white;font-size:24px;font-weight:bold")
+        self.status.setText(text.strip())
+        self.status.setStyleSheet(f"background:{color};color:white;font-size:15px;font-weight:bold;padding:6px 12px;border-radius:6px")
 
     def refresh(self):
         e = self.e
         if e.setup:
             self._status("■ ROI SETUP  (หยุดนับจริงชั่วคราว)", C_O)
         elif e.counting:
-            self._status(f"● COUNTING   {datetime.now():%d/%m/%Y %H:%M:%S}", C_G)
+            self._status(f"กำลังนับ  ·  {datetime.now():%d/%m/%Y %H:%M:%S}", C_G)
         else:
             why = e.auto_reason or "USER"
             hint = {"MOUSE": "เมาส์ขยับที่จอหลัก กด START เพื่อนับต่อ", "GRID": "จอหลักไม่ได้อยู่หน้า 16 ช่อง",
                     "NO SIGNAL": "ไม่มีสัญญาณภาพ", "USER": "หยุดโดยผู้ใช้"}[why]
-            self._status(f"■ PAUSED : {why}  ({hint})", C_R)
+            self._status(f"พักการนับ  ·  {hint}", C_R)
         rows = e.summary(); self.tv.setRowCount(len(rows))
+        self.chart.setRowCount(max(1, len(rows)))
+        if not rows:
+            self.chart.removeCellWidget(0, 1)
+            self.chart.takeItem(0, 0)
+            self.chart.setItem(0, 1, QTableWidgetItem("ยังไม่มีสถานี  ·  เพิ่มสถานีในเมนูตั้งค่าพื้นที่ตรวจจับ"))
+        peak = max((row["avg_ct_s"] or 0 for row in rows), default=0)
         for r, s in enumerate(rows):
+            self.chart.setItem(r, 0, QTableWidgetItem(str(s["station"])))
+            bar = self.chart.cellWidget(r, 1)
+            if bar is None:
+                bar = QProgressBar()
+                bar.setRange(0, 1000)
+                self.chart.setCellWidget(r, 1, bar)
+            average = s["avg_ct_s"]
+            bar.setValue(round(1000 * (average or 0) / peak) if peak else 0)
+            bar.setFormat(f"{average:.2f} s" if average != "" else "รอข้อมูล")
             bg = QColor("#FCE4D6") if s["n_stop"] else QColor("white")
             for c, (k, _) in enumerate(self.COLS):
                 it = QTableWidgetItem(str(s[k])); it.setTextAlignment(Qt.AlignCenter); it.setBackground(bg)
