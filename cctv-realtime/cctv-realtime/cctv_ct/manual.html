@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>คู่มือ CCTV Cycle Time v1.4 (PySide6) (Raspberry Pi 4)</title>
+<style>
+:root{--b:#1F3864;--g:#2E7D32;--r:#C62828;--o:#EF6C00;--bl:#1565C0;--gr:#616161}
+*{box-sizing:border-box}
+body{font-family:"Sarabun","TH Sarabun New","Noto Sans Thai","Tahoma",sans-serif;margin:0;background:#f4f6f9;color:#222;line-height:1.65;font-size:16px}
+header{background:var(--b);color:#fff;padding:22px 32px}
+header h1{margin:0;font-size:26px}header p{margin:4px 0 0;opacity:.85}
+.wrap{display:flex;max-width:1280px;margin:auto}
+nav{width:250px;flex-shrink:0;position:sticky;top:0;height:100vh;overflow:auto;padding:18px 10px 18px 18px;font-size:14.5px}
+nav a{display:block;color:var(--b);text-decoration:none;padding:3px 6px;border-radius:4px}
+nav a:hover{background:#dde4f0}nav .sub{padding-left:18px;font-size:13.5px}
+main{flex:1;padding:18px 32px 60px;min-width:0}
+section{background:#fff;border-radius:10px;padding:18px 26px;margin:0 0 18px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h2{color:var(--b);border-bottom:3px solid var(--b);padding-bottom:4px;margin-top:4px}
+h3{color:var(--b);margin-bottom:6px}
+table{border-collapse:collapse;width:100%;margin:8px 0 12px;font-size:15px}
+th{background:var(--b);color:#fff;text-align:left;padding:7px 9px}
+td{border:1px solid #d0d4da;padding:6px 9px;vertical-align:top}
+tr:nth-child(even) td{background:#f7f8fa}
+code,pre{font-family:Consolas,"DejaVu Sans Mono",monospace;font-size:14px}
+code{background:#eef1f6;padding:1px 5px;border-radius:3px}
+pre{background:#1e1e1e;color:#e6e6e6;padding:12px 14px;border-radius:6px;overflow:auto;position:relative}
+.copy{position:absolute;right:8px;top:8px;font-size:12px;padding:2px 8px;cursor:pointer;border:0;border-radius:3px;background:#555;color:#fff}
+.btn{display:inline-block;color:#fff;font-weight:bold;padding:3px 12px;border-radius:5px;font-size:14px;white-space:nowrap}
+.g{background:var(--g)}.r{background:var(--r)}.o{background:var(--o)}.bl{background:var(--bl)}.gr{background:var(--gr)}
+.note{border-left:5px solid var(--bl);background:#eaf2fc;padding:8px 14px;margin:10px 0;border-radius:4px}
+.warn{border-left:5px solid var(--r);background:#fdecea;padding:8px 14px;margin:10px 0;border-radius:4px}
+.ok{border-left:5px solid var(--g);background:#e8f5e9;padding:8px 14px;margin:10px 0;border-radius:4px}
+ol li,ul li{margin:3px 0}
+.diagram{background:#fafbfd;border:1px dashed #9aa7bd;padding:12px;font-family:Consolas,monospace;font-size:14px;white-space:pre;overflow:auto}
+.scr{display:grid;grid-template-columns:1.35fr 1fr;gap:8px;border:2px solid #333;border-radius:6px;padding:6px;background:#eee;font-size:13px}
+.scr .top{grid-column:1/3;background:var(--g);color:#fff;font-weight:bold;padding:6px 10px}
+.scr .live{background:#333;color:#ff0;display:grid;grid-template-columns:repeat(4,1fr);gap:1px;padding:1px;min-height:190px}
+.scr .live div{background:#555;color:#ddd;font-size:11px;padding:2px;position:relative}
+.scr .live .roi{position:absolute;left:30%;top:35%;width:40%;height:35%;border:2px solid #0f0}
+.scr .live .red{border-color:#f33}
+.scr .side .bt{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-bottom:6px}
+.scr .side .bt span{color:#fff;text-align:center;padding:6px 0;border-radius:4px;font-weight:bold}
+.scr .tbl{background:#fff;border:1px solid #aaa;padding:4px;font-size:12px}
+.num{display:inline-block;background:var(--o);color:#fff;border-radius:50%;width:22px;height:22px;text-align:center;line-height:22px;font-size:13px;font-weight:bold;margin-right:4px}
+@media print{nav{display:none}.copy{display:none}body{background:#fff}section{box-shadow:none;page-break-inside:avoid}}
+@media(max-width:900px){nav{display:none}main{padding:10px}}
+</style>
+</head>
+<body>
+<header>
+<h1>คู่มือ CCTV Cycle Time v1.4 (PySide6) — Raspberry Pi 4</h1>
+<p>UI: PySide6 (Qt) · วัด Cycle time อัตโนมัติจากภาพ NVR 16 ช่อง · ไม่ต่อ LAN · ไม่บันทึกรูป/วิดีโอ · Export CSV</p>
+</header>
+<div class="wrap">
+<nav>
+<b>สารบัญ</b>
+<a href="#s1">1. ภาพรวมระบบ</a>
+<a href="#s2">2. อุปกรณ์และการต่อสาย</a>
+<a href="#s3">3. ไฟล์ในชุดติดตั้ง</a>
+<a href="#s4">4. ติดตั้งครั้งแรก</a>
+<a class="sub" href="#s4a">4.1 เตรียม microSD / OS</a>
+<a class="sub" href="#s4b">4.2 คัดลอกไฟล์ลง Pi</a>
+<a class="sub" href="#s4c">4.3 รัน install.sh</a>
+<a class="sub" href="#s4d">4.4 Shortcut บน Desktop</a>
+<a href="#s5">5. ตั้งค่าครั้งแรก (Calibrate)</a>
+<a href="#s6">6. หน้าจอหลัก & ทุกปุ่ม</a>
+<a href="#s7">7. ROI SETUP (ทดสอบกรอบ)</a>
+<a href="#s8">8. หลักการนับ แดง→แดง / STOP</a>
+<a href="#s9">9. หยุดนับอัตโนมัติ</a>
+<a href="#s10">10. EXPORT CSV เลือกวันที่</a>
+<a href="#s11">11. รูปแบบไฟล์ CSV</a>
+<a href="#s12">12. config.json ทุกค่า</a>
+<a href="#s13">13. แก้โค้ดด้วย VS Code + Copilot</a>
+<a href="#s14">14. การใช้งานประจำวัน</a>
+<a href="#s15">15. แก้ปัญหา (Troubleshooting)</a>
+<a href="#s16">16. คำสั่งที่ใช้บ่อย</a>
+<a href="#s17">17. ข้อจำกัด / สิ่งที่ยังไม่ได้ทดสอบ</a>
+</nav>
+<main>
+
+<section id="s1">
+<h2>1. ภาพรวมระบบ</h2>
+<p>Raspberry Pi 4 รับภาพหน้าจอ 16 ช่องจาก NVR ผ่าน Capture card (USB) แล้วตรวจการเคลื่อนไหวในกรอบสี่เหลี่ยม (ROI) ของแต่ละสถานี เพื่อจับเวลา <b>แดง → แดง</b> เป็น Cycle time และแยกช่วงที่ยาวผิดปกติเป็น <b>STOP</b></p>
+<ul>
+<li>จอหลักของ NVR ใช้งานเหมือนเดิม — Pi แค่ "ดู" ภาพเดียวกัน (สัญญาณทางเดียว NVR → Pi)</li>
+<li>จอของ Pi แสดง: ภาพ Live 16 ช่อง + กรอบ ROI, ปุ่มควบคุม, ตาราง Cycle time แต่ละสถานี</li>
+<li><b>ไม่มีการบันทึกรูปหรือวิดีโอ</b> ภาพอยู่ใน RAM เพื่อแสดงผลเท่านั้น ข้อมูลที่เก็บมีแค่ CSV</li>
+<li>หยุดนับเองเมื่อ: มีคนขยับเมาส์ที่จอหลักต่อเนื่อง ≥ 4 วินาที / จอหลักไม่ได้อยู่หน้า 16 ช่อง / ไม่มีสัญญาณภาพ</li>
+</ul>
+<div class="note"><b>ต้องลงทีละเวอร์ชันไหม?</b> ไม่ต้อง — ลง <b>v1.4 ชุดนี้ชุดเดียว</b> เพราะทุกเวอร์ชันเป็นไฟล์เต็ม (ไม่ใช่ patch) · v1.4 = v1.3 ทุกฟังก์ชัน แต่เปลี่ยนหน้าจอเป็น PySide6</div>
+</section>
+
+<section id="s2">
+<h2>2. อุปกรณ์และการต่อสาย</h2>
+<h3>แบบ B (แนะนำ): HDMI Splitter</h3>
+<div class="diagram">NVR HDMI OUT ──► HDMI Splitter 1:2 ──┬─ OUT1 ──► จอหลัก (เดิม)
+                                    └─ OUT2 ──► สาย HDMI ──► Capture card ──► Pi [USB 3.0 สีฟ้า]
+Pi [micro HDMI0 ข้าง USB-C] ──► สาย micro HDMI→HDMI ──► จอของ Pi
+Pi [USB-C] ◄── Power Supply 15W 5V/3A</div>
+<h3>แบบ A: ใช้ VGA OUT ของ NVR</h3>
+<div class="diagram">NVR HDMI OUT ──► จอหลัก (เดิม)
+NVR VGA OUT  ──► ตัวแปลง VGA→HDMI (มีไฟเลี้ยง USB) ──► สาย HDMI ──► Capture card ──► Pi [USB 3.0]</div>
+<div class="warn">ช่อง <b>micro HDMI ของ Pi เป็นขาออกอย่างเดียว</b> รับภาพจาก NVR ไม่ได้ ภาพ NVR ต้องเข้าทาง Capture card → USB เท่านั้น</div>
+<table>
+<tr><th>ช่องบน Pi 4</th><th>ต่อกับ</th></tr>
+<tr><td>USB 3.0 (สีฟ้า)</td><td>Capture card HDMI→USB</td></tr>
+<tr><td>USB 2.0 (สีดำ)</td><td>เมาส์/คีย์บอร์ดของ Pi, ไฟเลี้ยงตัวแปลง VGA (แบบ A), USB flash สำหรับ Export</td></tr>
+<tr><td>micro HDMI0</td><td>จอของ Pi</td></tr>
+<tr><td>USB-C</td><td>Power supply 15W</td></tr>
+<tr><td>GPIO pin 4 (5V) / pin 6 (GND)</td><td>พัดลม</td></tr>
+</table>
+<p><b>ตั้งค่า NVR:</b> ให้แสดงหน้า 16 ช่องค้างไว้, ปิด Auto-sequence (สลับช่องอัตโนมัติ), ปิด Screen saver, Output resolution 1920×1080</p>
+</section>
+
+<section id="s3">
+<h2>3. ไฟล์ในชุดติดตั้ง</h2>
+<table>
+<tr><th>ไฟล์</th><th>หน้าที่</th></tr>
+<tr><td><code>cctv_ct.py</code></td><td>โปรแกรมหลัก v1.4 (UI PySide6)</td></tr>
+<tr><td><code>calibrate.py</code></td><td>บันทึกภาพอ้างอิง grid_ref.png และ cursor.png (ครั้งแรก)</td></tr>
+<tr><td><code>config.json</code></td><td>ค่าตั้งทั้งหมด + รายการสถานี</td></tr>
+<tr><td><code>install.sh</code></td><td>ติดตั้งแพ็กเกจ, สร้าง Shortcut, Autostart</td></tr>
+<tr><td><code>run.sh</code></td><td>เปิดโปรแกรมหลัก (กันเปิดซ้ำ, รอ Capture card, เขียน log)</td></tr>
+<tr><td><code>calibrate.sh</code></td><td>เปิด calibrate.py (ปิดโปรแกรมหลักให้ก่อน)</td></tr>
+<tr><td><code>check.sh</code></td><td>ตรวจ Capture card, ความละเอียด, fps, ความสว่างภาพ, อุณหภูมิ CPU</td></tr>
+<tr><td><code>install_copilot.sh</code></td><td>(ไม่บังคับ) ติดตั้ง VS Code + GitHub Copilot</td></tr>
+<tr><td><code>manual.html</code></td><td>คู่มือนี้</td></tr>
+</table>
+<p>โฟลเดอร์ที่สร้างอัตโนมัติ: <code>data/</code> (log รายวัน), <code>export/</code> (ไฟล์ที่ Export), <code>logs/</code> (log โปรแกรม)</p>
+</section>
+
+<section id="s4">
+<h2>4. ติดตั้งครั้งแรก</h2>
+<h3 id="s4a">4.1 เตรียม microSD / OS</h3>
+<ul>
+<li>ถ้าซื้อ microSD แบบ Pre-loaded Raspberry Pi OS: เสียบแล้วเปิดเครื่องได้เลย ทำตามหน้าตั้งค่าแรก (ประเทศ Thailand, ภาษา, ผู้ใช้, รหัสผ่าน, Wi-Fi)</li>
+<li>ถ้าเป็น microSD เปล่า: ใช้ <b>Raspberry Pi Imager</b> บน PC → เลือก Raspberry Pi 4 → <b>Raspberry Pi OS (64-bit)</b> (แบบมี Desktop) → เขียนลงการ์ด</li>
+<li><b>ต้องมีอินเทอร์เน็ตตอนติดตั้ง</b> (Wi-Fi หรือแชร์จากมือถือ) เพื่อดาวน์โหลดแพ็กเกจ หลังติดตั้งเสร็จ โปรแกรมใช้งานแบบ offline ได้</li>
+</ul>
+<h3 id="s4b">4.2 คัดลอกไฟล์ลง Pi</h3>
+<ol>
+<li>บน PC: copy โฟลเดอร์ <code>cctv_ct</code> (หรือไฟล์ .zip) ลง USB flash</li>
+<li>เสียบ USB ที่ Pi → เปิด File Manager → copy โฟลเดอร์ไปไว้ที่ <code>/home/&lt;ชื่อผู้ใช้&gt;/cctv_ct</code></li>
+<li>ถ้าเป็นไฟล์ zip เปิด Terminal แล้วพิมพ์:</li>
+</ol>
+<pre><button class="copy">copy</button>cd ~ && cp /media/$USER/*/cctv_ct_v1.4_setup.zip ~ && unzip -o cctv_ct_v1.4_setup.zip</pre>
+<h3 id="s4c">4.3 รัน install.sh</h3>
+<p>เปิด Terminal (ไอคอนจอดำบนแถบด้านบน) แล้ว copy คำสั่งนี้ไปวาง (คลิกขวา → Paste) กด Enter:</p>
+<pre><button class="copy">copy</button>cd ~/cctv_ct && bash install.sh</pre>
+<ul>
+<li>ใส่รหัสผ่านของ Pi เมื่อถาม (พิมพ์แล้วไม่ขึ้นตัวอักษร เป็นปกติ)</li>
+<li>คำถาม <i>เปิดโปรแกรมอัตโนมัติตอนบูตไหม?</i> → กด Enter = ใช่ / พิมพ์ n = ไม่</li>
+<li>สิ่งที่ install.sh ทำ: ติดตั้ง <code>python3-opencv python3-numpy v4l-utils fonts-thai-tlwg libxcb-cursor0</code> + <b>PySide6</b> (OS Trixie: จาก apt · OS Bookworm: pip ใน <code>~/cctv_ct/venv</code> ต้องเป็น OS 64-bit), เพิ่มสิทธิ์กล้อง, สร้างโฟลเดอร์, ทดสอบ import, สร้าง Shortcut, ตั้ง Autostart</li>
+<li>เสร็จแล้ว <b>รีบูต 1 ครั้ง</b>: <code>sudo reboot</code></li>
+</ul>
+<h3 id="s4d">4.4 Shortcut บน Desktop</h3>
+<table>
+<tr><th>Shortcut</th><th>ทำอะไร</th></tr>
+<tr><td>CCTV Cycle Time</td><td>เปิดโปรแกรมหลัก</td></tr>
+<tr><td>CCTV Calibrate</td><td>บันทึก grid_ref.png / cursor.png</td></tr>
+<tr><td>CCTV Check Camera</td><td>ตรวจ Capture card และสัญญาณภาพ</td></tr>
+<tr><td>CCTV Data Folder</td><td>เปิดโฟลเดอร์ export</td></tr>
+<tr><td>Internet</td><td>เปิด Browser (Google)</td></tr>
+<tr><td>GitHub Copilot (Web)</td><td>เปิด github.com/copilot ใน Browser</td></tr>
+<tr><td>CCTV Manual</td><td>เปิดคู่มือนี้</td></tr>
+<tr><td>Edit CCTV Code (VS Code + Copilot)</td><td>มีหลังรัน install_copilot.sh — ดูหัวข้อ 13</td></tr>
+</table>
+<div class="note">ถ้าดับเบิลคลิกแล้วมีหน้าต่างถาม Execute ให้เลือก <b>Execute</b> (install.sh ตั้งค่าให้ไม่ถามแล้ว แต่บางรุ่น OS อาจยังถาม)</div>
+</section>
+
+<section id="s5">
+<h2>5. ตั้งค่าครั้งแรก (Calibrate)</h2>
+<ol>
+<li>ดับเบิลคลิก <b>CCTV Check Camera</b> → ต้องขึ้น <code>OK size 1920x1080 ~xx fps</code> ถ้าขึ้น FAIL ดูหัวข้อ 15</li>
+<li>ที่จอหลัก NVR: ให้อยู่หน้า 16 ช่อง และ <b>เลื่อนเมาส์ไปไว้บนพื้นที่สีเรียบ</b></li>
+<li>ดับเบิลคลิก <b>CCTV Calibrate</b> หน้าต่างภาพจะเปิดขึ้น (มีเส้นเหลืองแบ่ง 16 ช่อง)</li>
+</ol>
+<table>
+<tr><th>ปุ่ม</th><th>ทำอะไร</th><th>เงื่อนไข</th></tr>
+<tr><td><b>g</b></td><td>บันทึก <code>grid_ref.png</code> ใช้ตรวจว่าจอหลักยังอยู่หน้า 16 ช่อง</td><td>ไม่มีเมนูเปิด, หน้า 16 ช่องปกติ</td></tr>
+<tr><td><b>c</b></td><td>ลากกรอบรอบ <b>ลูกศรเมาส์</b> ให้พอดี → กด Enter/Space → บันทึก <code>cursor.png</code></td><td>ลูกศรอยู่บนพื้นเรียบ ไม่ทับวัตถุ</td></tr>
+<tr><td><b>q</b></td><td>ออก</td><td></td></tr>
+</table>
+<div class="note">ถ้าไม่มี <code>grid_ref.png</code> → ระบบข้ามการตรวจหน้า 16 ช่อง · ถ้าไม่มี <code>cursor.png</code> → ระบบข้ามการตรวจเมาส์ (โปรแกรมยังทำงานได้ แต่ไม่หยุดนับอัตโนมัติในกรณีนั้น)</div>
+<p>ขั้นต่อไป: เปิด <b>CCTV Cycle Time</b> → กด <span class="btn o">ROI SETUP</span> เพื่อเพิ่มกรอบทีละสถานี (หัวข้อ 7)</p>
+</section>
+
+<section id="s6">
+<h2>6. หน้าจอหลัก &amp; ทุกปุ่ม</h2>
+<div class="scr">
+<div class="top">● COUNTING 03/12/2026 10:15:22</div>
+<div class="live">
+<div>CH01<span class="roi"></span></div><div>CH02<span class="roi red"></span></div><div>CH03<span class="roi"></span></div><div>CH04</div>
+<div>CH05</div><div>CH06</div><div>CH07</div><div>CH08</div>
+<div>CH09</div><div>CH10</div><div>CH11</div><div>CH12</div>
+<div>CH13</div><div>CH14</div><div>CH15</div><div>CH16</div>
+</div>
+<div class="side">
+<div class="bt"><span class="g">▶ START</span><span class="r">❚❚ PAUSE</span><span class="gr">RESET</span><span class="bl">EXPORT</span><span class="o">ROI SETUP</span></div>
+<div class="tbl">St. | Last | Avg CT | Std | N | Stop | Stop min<br>ST1 | 11.2 | 11.4 | 11 | 245 | 2 | 9.6<br>ST2 | 10.9 | 11.1 | 11 | 250 | 0 | 0.0</div>
+</div>
+</div>
+<h3>แถบสถานะด้านบน</h3>
+<table>
+<tr><th>แสดง</th><th>สี</th><th>ความหมาย</th></tr>
+<tr><td>● COUNTING + วันเวลา</td><td style="color:var(--g)">เขียว</td><td>กำลังนับ</td></tr>
+<tr><td>■ PAUSED : USER</td><td style="color:var(--r)">แดง</td><td>กด PAUSE เอง</td></tr>
+<tr><td>■ PAUSED : MOUSE</td><td style="color:var(--r)">แดง</td><td>เมาส์ที่จอหลักขยับ ≥ 4 s → ต้องกด START เพื่อนับต่อ</td></tr>
+<tr><td>■ PAUSED : GRID</td><td style="color:var(--r)">แดง</td><td>จอหลักไม่อยู่หน้า 16 ช่อง (เมนู/Playback) → กลับมาเองเมื่อจอกลับหน้า 16 ช่อง</td></tr>
+<tr><td>■ PAUSED : NO SIGNAL</td><td style="color:var(--r)">แดง</td><td>ไม่มีภาพ/จอดำ → กลับมาเองเมื่อภาพกลับ</td></tr>
+<tr><td>■ ROI SETUP</td><td style="color:var(--o)">ส้ม</td><td>อยู่ในโหมดตั้งกรอบ หยุดนับจริงชั่วคราว</td></tr>
+</table>
+<h3>ภาพ Live ด้านซ้าย</h3>
+<ul>
+<li>เส้นเหลือง = เส้นแบ่ง 16 ช่อง</li>
+<li>กรอบ <b style="color:#0a0">เขียว</b> = รอ (ไม่มีการเคลื่อนไหว), <b style="color:#d00">แดง</b> = มีการเคลื่อนไหว, <b style="color:#888">เทา</b> = หยุดนับ</li>
+<li>ชื่อสถานี + ตัวเลขวินาที เช่น <code>ST1 8s</code> = เวลาที่ผ่านไปตั้งแต่แดงครั้งล่าสุด</li>
+<li><code>MOUSE MOVING</code> สีส้ม = ตรวจพบเมาส์ขยับที่จอหลัก (ระหว่างนี้ไม่รับ event)</li>
+</ul>
+<h3>ปุ่ม</h3>
+<table>
+<tr><th>ปุ่ม</th><th>ทำอะไร</th><th>หมายเหตุ</th></tr>
+<tr><td><span class="btn g">▶ START</span></td><td>เริ่ม/นับต่อ ล้างสถานะ auto-pause</td><td>หลังกด จุดเริ่มจับเวลาเริ่มใหม่ (แดงแรกยังไม่เกิด interval)</td></tr>
+<tr><td><span class="btn r">❚❚ PAUSE</span></td><td>หยุดนับ</td><td>ช่วงที่หยุด <b>ไม่ถูกนับเป็น STOP</b></td></tr>
+<tr><td><span class="btn gr">RESET</span></td><td>ล้างตัวเลขบนหน้าจอ</td><td><b>ไม่ลบไฟล์ log</b> ใน data/</td></tr>
+<tr><td><span class="btn bl">EXPORT</span></td><td>เปิดหน้าต่างเลือกวันที่และ Export CSV</td><td>หัวข้อ 10</td></tr>
+<tr><td><span class="btn o">ROI SETUP</span></td><td>เพิ่ม/แก้/ทดสอบกรอบทีละสถานี</td><td>หัวข้อ 7</td></tr>
+<tr><td>ปุ่ม <b>Esc</b> บนคีย์บอร์ด</td><td>ออกจากโปรแกรม</td><td>เปิดใหม่ด้วย Shortcut</td></tr>
+</table>
+<h3>ตาราง</h3>
+<table>
+<tr><th>คอลัมน์</th><th>ความหมาย</th></tr>
+<tr><td>St.</td><td>ชื่อสถานี</td></tr>
+<tr><td>Last</td><td>interval แดง→แดง ล่าสุด (วินาที) รวม STOP</td></tr>
+<tr><td>Avg CT</td><td>ค่าเฉลี่ย Cycle time วันนี้ (เฉพาะ CYCLE ไม่รวม STOP)</td></tr>
+<tr><td>Std</td><td>Standard CT ที่ตั้งไว้</td></tr>
+<tr><td>N</td><td>จำนวน Cycle วันนี้</td></tr>
+<tr><td>Stop</td><td>จำนวนครั้ง STOP (แถวเป็นสีส้มเมื่อมี STOP)</td></tr>
+<tr><td>Stop min</td><td>เวลา STOP รวม (นาที)</td></tr>
+</table>
+<p>ตารางล้างเองเมื่อขึ้นวันใหม่ (ข้อมูลวันก่อนอยู่ในไฟล์) ถ้าปิด-เปิดโปรแกรมระหว่างวัน ตัวเลขของวันนี้จะโหลดกลับจากไฟล์</p>
+</section>
+
+<section id="s7">
+<h2>7. ROI SETUP — เพิ่มกรอบทีละช่องและทดสอบก่อนใช้</h2>
+<p>กด <span class="btn o">ROI SETUP</span> หน้าต่างตั้งค่าจะเปิดทางขวา การนับจริงหยุดชั่วคราว</p>
+<ol>
+<li><span class="num">1</span><b>เลือกสถานี</b> — <code>+ NEW station</code> = เพิ่มใหม่ (ชื่อ ST1, ST2… อัตโนมัติ แก้ชื่อได้ในช่อง "ชื่อ") หรือเลือกชื่อเดิมเพื่อแก้</li>
+<li><span class="num">2</span><b>ลากกรอบบนภาพ Live ด้านซ้าย</b> — กดค้างแล้วลาก (กรอบม่วง) ปล่อยแล้วเป็นกรอบ <b>TEST สีเหลือง</b> ตัวเลขบนกรอบ = ค่า Motion
+  <ul><li>กรอบจะถูกตัดให้อยู่ในช่องเดียว (ช่องที่จุดกลางกรอบอยู่)</li>
+  <li>วางให้คลุม <b>เฉพาะจุดที่ชิ้นงาน/แขนเครื่องผ่าน</b> 1 ครั้งต่อรอบ เลี่ยงตัวหนังสือ OSD/นาฬิกา และจุดที่คนเดินผ่านบ่อย</li></ul></li>
+<li><span class="num">3</span><b>กด "วัด Noise 5 s"</b> ตอน <b>ไม่มีชิ้นงาน</b>ในกรอบ → ช่อง Noise แสดง "วัด..." 5 วินาที แล้วได้ค่า จากนั้นรอชิ้นงานผ่าน 2–3 รอบ → ได้ค่า Peak</li>
+<li><span class="num">4</span><b>ดูค่าและตั้ง Threshold</b> — กด <b>ใช้ค่าแนะนำ</b> หรือพิมพ์เอง (มีผลทันที)</li>
+<li><span class="num">5</span><b>ดูผลทดสอบ แดง→แดง</b> ว่าตรงกับรอบจริงไหม แล้วกด <span class="btn g">ACCEPT</span></li>
+</ol>
+<h3>องค์ประกอบในหน้าต่าง ROI SETUP</h3>
+<table>
+<tr><th>ส่วน</th><th>ความหมาย</th></tr>
+<tr><td>Motion ตอนนี้</td><td>ค่าการเคลื่อนไหวในกรอบ (0–255 ค่าเฉลี่ยความต่างระหว่างเฟรม กรองให้นุ่ม)</td></tr>
+<tr><td>Noise (นิ่ง)</td><td>ค่าสูงสุดตอนไม่มีชิ้นงาน (จากปุ่มวัด Noise)</td></tr>
+<tr><td>Peak (ชิ้นงาน)</td><td>ค่าสูงสุดที่เคยเห็นหลังวัด Noise</td></tr>
+<tr><td>สถานะ</td><td>แดง / เขียว ตาม threshold ปัจจุบัน</td></tr>
+<tr><td>กราฟ</td><td>ค่า Motion ย้อนหลัง 30 s · เส้นประแดง = on · เส้นประเขียว = off · เส้นประเทา = Noise</td></tr>
+<tr><td>ปุ่ม ล้าง Peak/ผลทดสอบ</td><td>เริ่มนับ Peak และผลทดสอบใหม่</td></tr>
+<tr><td>on (แดง) &gt;</td><td>Motion เกินค่านี้ติดกัน <code>min_on</code> เฟรม → แดง</td></tr>
+<tr><td>off (เขียว) &lt;</td><td>Motion ต่ำกว่าค่านี้ติดกัน <code>min_off</code> เฟรม → กลับเขียว (ต้องน้อยกว่า on)</td></tr>
+<tr><td>min_on / min_off</td><td>จำนวนเฟรมยืนยัน (8 เฟรม ≈ 1 วินาที) เพิ่มเพื่อกันแดงหลอก/แดงซ้ำ</td></tr>
+<tr><td>Std CT s</td><td>Standard cycle time ของสถานี (ใช้คำนวณ over_std และ stop_s)</td></tr>
+<tr><td>STOP ≥ s</td><td>interval ตั้งแต่ค่านี้ขึ้นไปนับเป็น STOP</td></tr>
+<tr><td>แนะนำ</td><td>on = Noise + 50%×(Peak−Noise), off = Noise + 20%×(Peak−Noise) และคุณภาพกรอบ: Peak/Noise ≥ 3× <b>ดี</b>, 2–3× <b>พอใช้</b>, &lt; 2× <b>ไม่ดี</b> (ย้าย/ย่อกรอบ)</td></tr>
+<tr><td>ผลทดสอบ</td><td>จำนวนครั้งที่แดง + interval แดง→แดง ล่าสุด 8 ค่า + ค่าเฉลี่ย · มีคำเตือนถ้ามีช่วงสั้นกว่าครึ่งของ Std CT (อาจแดงซ้ำ)</td></tr>
+<tr><td><span class="btn g">ACCEPT</span></td><td>บันทึกลง config.json และใช้กับการนับจริงทันที</td></tr>
+<tr><td><span class="btn gr">ปิดสถานีนี้</span></td><td>เลิกนับสถานีที่เลือก (ข้อมูลเดิมยังอยู่ · เปิดคืนโดยเลือกแล้ว ACCEPT ใหม่)</td></tr>
+<tr><td><span class="btn r">ปิด SETUP</span></td><td>ออกจากโหมดตั้งค่า กลับไปนับ</td></tr>
+</table>
+<h3>วิธีอ่านผล / ปรับค่า</h3>
+<table>
+<tr><th>อาการ</th><th>แก้</th></tr>
+<tr><td>ไม่แดงเลยตอนชิ้นงานผ่าน</td><td>ลด on · ขยายกรอบให้คลุมทางผ่าน</td></tr>
+<tr><td>แดงเองตอนไม่มีชิ้นงาน</td><td>เพิ่ม on · ย้ายกรอบหนีแสงกระพริบ/คนเดิน/OSD</td></tr>
+<tr><td>แดง 2 ครั้งต่อ 1 ชิ้น (interval สั้นผิดปกติ)</td><td>เพิ่ม min_off (เช่น 8–12) · ลด off</td></tr>
+<tr><td>ค้างแดงนาน ไม่กลับเขียว</td><td>เพิ่ม off · ลด min_off</td></tr>
+<tr><td>Peak/Noise &lt; 2×</td><td>ย่อกรอบให้เหลือเฉพาะจุดที่เปลี่ยนชัดที่สุด</td></tr>
+</table>
+</section>
+
+<section id="s8">
+<h2>8. หลักการนับ แดง → แดง และ STOP</h2>
+<p>ทุกครั้งที่กรอบเปลี่ยน <b>เขียว → แดง</b> โปรแกรมคำนวณ interval = เวลาแดงครั้งนี้ − เวลาแดงครั้งก่อน แล้วจำแนก:</p>
+<table>
+<tr><th>interval</th><th>type</th><th>คำนวณ</th></tr>
+<tr><td>&lt; min_ct (3 s)</td><td>ไม่บันทึก</td><td>ถือเป็น noise/แดงซ้ำ (ไม่เลื่อนจุดเริ่ม)</td></tr>
+<tr><td>min_ct ≤ interval &lt; stop_th</td><td><b>CYCLE</b></td><td>cycle_s = interval · over_std_s = interval − Std CT</td></tr>
+<tr><td>≥ stop_th (60 s)</td><td><b>STOP</b></td><td>stop_s = interval − Std CT (เวลาที่เสียไป)</td></tr>
+</table>
+<p><b>ตัวอย่าง</b> Std CT = 11 s: interval 11.3 → CYCLE, over_std 0.3 · interval 300 → STOP, stop_s = 289</p>
+<div class="note">หลัง START / auto-resume / ปิด SETUP แดงครั้งแรกเป็นแค่จุดเริ่ม ยังไม่เกิดแถวข้อมูล ช่วงเวลาที่หยุดนับจึง<b>ไม่ถูกนับเป็น STOP</b> (ดูเวลาหยุดได้ใน events.csv)</div>
+</section>
+
+<section id="s9">
+<h2>9. หยุดนับอัตโนมัติ</h2>
+<table>
+<tr><th>เหตุ</th><th>ตรวจจาก</th><th>กลับมานับ</th><th>ค่าที่ปรับได้</th></tr>
+<tr><td>MOUSE</td><td>ลูกศรเมาส์ (cursor.png) ขยับต่อเนื่อง ≥ 4 s (หยุดได้ไม่เกิน 0.6 s)</td><td>กด START (หรือตั้ง auto_resume_sec)</td><td>mouse.hold_sec, gap_sec, match_th, move_px</td></tr>
+<tr><td>GRID</td><td>เส้นแบ่ง 16 ช่องต่างจาก grid_ref.png</td><td>อัตโนมัติ</td><td>grid.diff_th</td></tr>
+<tr><td>NO SIGNAL</td><td>อ่านภาพไม่ได้ / ภาพมืด (ค่าเฉลี่ย &lt; 5)</td><td>อัตโนมัติ</td><td>-</td></tr>
+</table>
+<p>ระหว่างเมาส์ขยับ (ยังไม่ครบ 4 s) โปรแกรมจะไม่รับ event เพื่อไม่ให้ลูกศรที่วิ่งผ่านกรอบถูกนับ</p>
+</section>
+
+<section id="s10">
+<h2>10. EXPORT CSV เลือกวันที่</h2>
+<ol>
+<li>กด <span class="btn bl">EXPORT</span></li>
+<li>เลือกวันที่จากรายการ (กดได้หลายวัน) หรือปุ่มลัด: <b>วันนี้ / เมื่อวาน / 7 วัน / ทั้งหมด / ล้าง</b></li>
+<li>หรือพิมพ์ในช่อง: <code>23/10/2026, 24/10/2026</code> หรือช่วง <code>23/10/2026-31/10/2026</code> (ถ้าพิมพ์ จะใช้ค่าที่พิมพ์แทนรายการ)</li>
+<li>กด <span class="btn bl">EXPORT</span> → ได้โฟลเดอร์ <code>export/CT_20261023-20261024_HHMMSS/</code></li>
+<li>ถ้าเสียบ USB flash ไว้ จะ copy โฟลเดอร์ลง USB อัตโนมัติ (ข้อความขึ้น "+ USB")</li>
+</ol>
+<p>วันที่ไม่มีข้อมูลจะแจ้งในหน้าต่าง · เปิดไฟล์ที่ Export ได้จาก Shortcut <b>CCTV Data Folder</b></p>
+</section>
+
+<section id="s11">
+<h2>11. รูปแบบไฟล์ CSV</h2>
+<p>ทุกไฟล์เป็น UTF-8 (BOM) เปิดใน Excel ภาษาไทยได้ · วันที่ dd/mm/yyyy</p>
+<h3>data/log_YYYYMMDD.csv และ cycle_detail.csv / ct_STx.csv</h3>
+<table>
+<tr><th>คอลัมน์</th><th>ความหมาย</th></tr>
+<tr><td>date</td><td>วันที่</td></tr><tr><td>station</td><td>สถานี</td></tr>
+<tr><td>red_prev / red_now</td><td>เวลาแดงครั้งก่อน / ครั้งนี้</td></tr>
+<tr><td>interval_s</td><td>แดง→แดง (s)</td></tr><tr><td>std_ct_s</td><td>Standard CT</td></tr>
+<tr><td>type</td><td>CYCLE หรือ STOP</td></tr>
+<tr><td>cycle_s</td><td>เฉพาะ CYCLE</td></tr><tr><td>over_std_s</td><td>cycle − std (ติดลบ = เร็วกว่ามาตรฐาน)</td></tr>
+<tr><td>stop_s</td><td>เฉพาะ STOP = interval − std</td></tr>
+</table>
+<h3>summary_by_day.csv</h3>
+<p>แยกรายวัน × สถานี และแถว <b>TOTAL</b> รวมทุกวันที่เลือก: <code>n_cycle, last_s, avg_ct_s, min_ct_s, max_ct_s, sd_ct_s, n_stop, stop_total_s, stop_total_min, measured_min, stop_ratio_pct</code></p>
+<p><code>stop_ratio_pct</code> = เวลา STOP ÷ เวลาที่วัดได้ (ไม่รวมช่วงหยุดนับ)</p>
+<h3>events.csv</h3>
+<p>USER START / USER PAUSE / USER RESET / AUTO PAUSE: MOUSE|GRID|NO SIGNAL / AUTO RESUME / ROI SETUP START|END / ROI ACCEPT / ROI DISABLE</p>
+</section>
+
+<section id="s12">
+<h2>12. config.json ทุกค่า</h2>
+<div class="warn">แก้ไฟล์ตอน <b>ปิดโปรแกรม</b> เท่านั้น (โปรแกรมเขียนทับเมื่อกด ACCEPT) · ระวังเครื่องหมาย , และ " ให้ถูกรูปแบบ JSON</div>
+<table>
+<tr><th>ค่า</th><th>ค่าเริ่มต้น</th><th>ความหมาย</th></tr>
+<tr><td>device</td><td>0</td><td>หมายเลข /dev/videoN ของ Capture card</td></tr>
+<tr><td>width / height</td><td>1920 / 1080</td><td>ความละเอียดที่ขอจาก Capture card</td></tr>
+<tr><td>scale</td><td>0.5</td><td>ย่อภาพสำหรับตรวจ GRID/เมาส์ (ROI ใช้ภาพเต็ม)</td></tr>
+<tr><td>proc_fps</td><td>8</td><td>เฟรม/วินาทีที่ประมวลผล (ลดถ้า CPU ร้อน/หนัก)</td></tr>
+<tr><td>view_w / view_fps</td><td>800 / 8</td><td>ความกว้างภาพ Live บนจอ Pi / fps แสดงผล (จอ 7" ใช้ ~550)</td></tr>
+<tr><td>data_dir / export_dir</td><td>data / export</td><td>โฟลเดอร์เก็บ log / export</td></tr>
+<tr><td>mouse.enable</td><td>true</td><td>เปิดตรวจเมาส์</td></tr>
+<tr><td>mouse.template</td><td>cursor.png</td><td>ภาพลูกศรเมาส์</td></tr>
+<tr><td>mouse.match_th</td><td>0.75</td><td>ความเหมือนขั้นต่ำ (ลด = จับง่ายขึ้น แต่หลอกง่ายขึ้น)</td></tr>
+<tr><td>mouse.move_px</td><td>3</td><td>ขยับเกินกี่ px ถึงนับว่าขยับ</td></tr>
+<tr><td>mouse.hold_sec</td><td>4.0</td><td>ขยับต่อเนื่องกี่วินาทีถึงหยุดนับ</td></tr>
+<tr><td>mouse.gap_sec</td><td>0.6</td><td>หยุดขยับได้ไม่เกินกี่วินาทีถึงยังถือว่าต่อเนื่อง</td></tr>
+<tr><td>mouse.auto_resume_sec</td><td>0</td><td>0 = ต้องกด START เอง · &gt;0 = เมาส์นิ่งครบกี่วินาทีแล้วนับต่อเอง</td></tr>
+<tr><td>grid.enable / ref</td><td>true / grid_ref.png</td><td>ตรวจหน้า 16 ช่อง</td></tr>
+<tr><td>grid.diff_th</td><td>25</td><td>ความต่างของเส้นแบ่งที่ยอมได้ (เพิ่มถ้าหยุดนับ GRID บ่อยทั้งที่จอปกติ)</td></tr>
+<tr><td>grid.auto_resume</td><td>true</td><td>กลับมานับเองเมื่อจอกลับหน้า 16 ช่อง</td></tr>
+<tr><td>roi_setup.history_sec / idle_sec</td><td>30 / 5</td><td>ความยาวกราฟ / เวลาวัด Noise</td></tr>
+<tr><td>channel_default</td><td>on 12, off 6, min_on 2, min_off 4, std_ct 11, min_ct 3, stop_th 60</td><td>ค่าเริ่มต้นของสถานีใหม่</td></tr>
+<tr><td>channels[]</td><td>[]</td><td>รายการสถานี (สร้างจาก ROI SETUP): name, cell (1–16), roi [x,y,w,h สัดส่วนในช่อง], threshold, std_ct, min_ct, stop_th, enable</td></tr>
+</table>
+</section>
+
+<section id="s13">
+<h2>13. แก้โค้ดด้วย VS Code + GitHub Copilot (ไม่บังคับ)</h2>
+<p>ต้องมี: อินเทอร์เน็ต · บัญชี GitHub ที่มีสิทธิ์ใช้ Copilot (ของบริษัทหรือส่วนตัว) · แนะนำ Pi 4 RAM ≥ 4 GB</p>
+<pre><button class="copy">copy</button>cd ~/cctv_ct && bash install_copilot.sh</pre>
+<ol>
+<li>สคริปต์ติดตั้ง VS Code (<code>sudo apt install code</code>) + ส่วนขยาย GitHub Copilot, Copilot Chat, Python และสร้าง Shortcut <b>Edit CCTV Code</b></li>
+<li>เปิด Shortcut → VS Code เปิดโฟลเดอร์ cctv_ct</li>
+<li>กดไอคอน <b>Accounts</b> (รูปคน มุมซ้ายล่าง) → <b>Sign in with GitHub</b> → ยืนยันใน Browser</li>
+<li>เปิด Copilot Chat (ไอคอน Copilot แถบบน หรือ Ctrl+Alt+I) แล้วสั่งเป็นภาษาไทย/อังกฤษ เช่น "เพิ่มคอลัมน์ shift ใน CSV"</li>
+<li>แก้เสร็จ: Ctrl+S บันทึก → ปิดโปรแกรมหลัก (Esc) → เปิดใหม่</li>
+</ol>
+<div class="warn">ก่อนแก้ควร backup: <code>cp ~/cctv_ct/cctv_ct.py ~/cctv_ct/cctv_ct_backup.py</code> · การใช้ Copilot/ส่งโค้ดออกอินเทอร์เน็ต ควรตรวจกับนโยบาย IT ของบริษัทก่อน · ถ้าไม่มี Copilot ในเครื่อง ใช้ Shortcut <b>GitHub Copilot (Web)</b> ผ่าน Browser แทนได้</div>
+</section>
+
+<section id="s14">
+<h2>14. การใช้งานประจำวัน</h2>
+<ol>
+<li>เปิด Pi (ถ้าตั้ง Autostart โปรแกรมเปิดเองหลังบูต ~10 วินาที)</li>
+<li>เช็คแถบบน = <b>COUNTING</b> และกรอบ ROI อยู่ตรงตำแหน่ง</li>
+<li>ใช้จอหลักตามปกติ — ถ้าขยับเมาส์นาน/เข้า Playback ระบบหยุดนับเอง → เสร็จแล้วกลับหน้า 16 ช่อง และกด <span class="btn g">▶ START</span> ที่จอ Pi ถ้าขึ้น PAUSED : MOUSE</li>
+<li>สิ้นวัน/สิ้นสัปดาห์: <span class="btn bl">EXPORT</span> → เลือกวัน → เสียบ USB → นำไฟล์ไปวิเคราะห์ใน Excel/Power BI</li>
+<li>ปิดเครื่อง: Esc → เมนู Raspberry → Shutdown (อย่าดึงปลั๊กขณะทำงาน เสี่ยง microSD เสีย)</li>
+</ol>
+</section>
+
+<section id="s15">
+<h2>15. แก้ปัญหา (Troubleshooting)</h2>
+<table>
+<tr><th>อาการ</th><th>สาเหตุที่เป็นไปได้</th><th>แก้</th></tr>
+<tr><td>PAUSED : NO SIGNAL ตลอด / check.sh FAIL</td><td>Capture card ไม่เสียบ, สาย HDMI หลวม, Splitter ไม่มีไฟ, device ผิด</td><td>เสียบใหม่ที่ USB 3.0 · รัน check.sh ดูรายการ /dev/video* · ถ้าเป็น video1 ให้แก้ <code>"device": 1</code></td></tr>
+<tr><td>ภาพเป็นสีดำ แต่ fps ปกติ</td><td>NVR ไม่ส่งภาพออกช่องนั้น</td><td>รีบูต NVR ขณะเสียบสายครบ · ปิด Sub/Aux screen ในเมนู Display</td></tr>
+<tr><td>PAUSED : GRID บ่อยทั้งที่จอปกติ</td><td>grid_ref.png ถ่ายตอนมีเมาส์/เมนู หรือแสงจอเปลี่ยน</td><td>Calibrate กด g ใหม่ · เพิ่ม grid.diff_th</td></tr>
+<tr><td>เมาส์ขยับแล้วไม่หยุดนับ</td><td>cursor.png ไม่ตรง / match_th สูงไป</td><td>Calibrate กด c ใหม่ (ลากพอดีลูกศร) · ลด match_th เป็น 0.6–0.65</td></tr>
+<tr><td>หยุดนับ MOUSE เองทั้งที่ไม่มีใครจับ</td><td>มีวัตถุคล้ายลูกศรขยับในภาพ</td><td>เพิ่ม match_th · เพิ่ม hold_sec</td></tr>
+<tr><td>Cycle ไม่ขึ้น / แดงเพี้ยน</td><td>threshold ไม่เหมาะ</td><td>ROI SETUP → วัด Noise ใหม่ → ใช้ค่าแนะนำ (หัวข้อ 7)</td></tr>
+<tr><td>ModuleNotFoundError: PySide6</td><td>ติดตั้ง PySide6 ไม่สำเร็จ / รันด้วย python3 ตรงๆ บน Bookworm</td><td>รันผ่าน run.sh (ใช้ venv ให้เอง) หรือ <code>~/cctv_ct/venv/bin/python cctv_ct.py</code> · รัน install.sh ใหม่ตอนมีเน็ต</td></tr>
+<tr><td>Qt error: could not load the Qt platform plugin "xcb"/"wayland"</td><td>ขาด library ของ Qt</td><td><code>sudo apt install libxcb-cursor0</code> · หรือลอง <code>QT_QPA_PLATFORM=xcb bash run.sh</code></td></tr>
+<tr><td>ตัวหนังสือไทยเป็นสี่เหลี่ยม</td><td>ไม่มีฟอนต์ไทย</td><td><code>sudo apt install fonts-thai-tlwg</code> แล้วเปิดใหม่</td></tr>
+<tr><td>โปรแกรมไม่เปิด / ปิดเอง</td><td>error ใน Python หรือ config.json ผิดรูปแบบ</td><td>ดู <code>~/cctv_ct/logs/run.log</code> · ตรวจ JSON · รันใน Terminal: <code>cd ~/cctv_ct && bash run.sh</code> แล้วดู logs/run.log</td></tr>
+<tr><td>Calibrate บอก "อ่านภาพไม่ได้"</td><td>โปรแกรมหลักใช้กล้องอยู่</td><td>ปิดโปรแกรมหลัก (Esc) ก่อน (calibrate.sh ปิดให้อัตโนมัติ)</td></tr>
+<tr><td>เครื่องช้า / ภาพกระตุก</td><td>CPU ร้อน หรือ fps สูงไป</td><td>ติดพัดลม · ลด proc_fps/view_fps เป็น 5 · check.sh ดู temp (ควร &lt; 75°C)</td></tr>
+<tr><td>Export แล้วไม่มีใน USB</td><td>USB mount ไม่ขึ้น</td><td>เปิด File Manager ให้เห็น USB ก่อนกด Export · copy จาก CCTV Data Folder เอง</td></tr>
+<tr><td>apt install ไม่ได้</td><td>ไม่มีอินเทอร์เน็ต</td><td>ต่อ Wi-Fi/แชร์เน็ตมือถือ แล้วรัน install.sh ใหม่</td></tr>
+</table>
+</section>
+
+<section id="s16">
+<h2>16. คำสั่งที่ใช้บ่อย (copy ไปวางใน Terminal)</h2>
+<pre><button class="copy">copy</button># เปิดโปรแกรมจาก Terminal (เห็น error)
+cd ~/cctv_ct && ( [ -x venv/bin/python ] && venv/bin/python cctv_ct.py || python3 cctv_ct.py )</pre>
+<pre><button class="copy">copy</button># ดู log 50 บรรทัดล่าสุด
+tail -n 50 ~/cctv_ct/logs/run.log</pre>
+<pre><button class="copy">copy</button># ปิดโปรแกรมที่ค้าง
+pkill -f cctv_ct.py</pre>
+<pre><button class="copy">copy</button># เปิด / ปิด Autostart
+bash ~/cctv_ct/install.sh --autostart
+rm -f ~/.config/autostart/cctv_ct.desktop</pre>
+<pre><button class="copy">copy</button># backup ค่าตั้งและข้อมูลลง USB
+cp -r ~/cctv_ct/config.json ~/cctv_ct/data /media/$USER/*/</pre>
+<pre><button class="copy">copy</button># ตรวจ Capture card
+v4l2-ctl --list-devices</pre>
+</section>
+
+<section id="s17">
+<h2>17. ข้อจำกัด / สิ่งที่ยังไม่ได้ทดสอบ</h2>
+<ul>
+<li>ส่วนคำนวณ (แดง→แดง, CYCLE/STOP, Export, ค่าแนะนำ threshold) ทดสอบด้วยข้อมูล/ภาพจำลองแล้ว — <b>หน้าจอ PySide6, Capture card จริง และ NVR จริง ยังไม่ได้ทดสอบ</b></li>
+<li>ค่าเริ่มต้น (on 12, off 6, stop 60 s, mouse 0.75) เป็นค่าตั้งต้น ต้องจูนที่หน้างานผ่าน ROI SETUP</li>
+<li>ภาพ 16 ช่อง แต่ละช่องเหลือ ~480×270 px เหมาะกับการเคลื่อนไหวใหญ่ (ชิ้นงาน/แขนเครื่อง/คนเข้า-ออก)</li>
+<li>ความละเอียดเวลา ≈ 1 เฟรม (8 fps ≈ ±0.13 s)</li>
+<li>ถ้า NVR ซ่อนลูกศรเมาส์ หรือลูกศรเปลี่ยนรูป การตรวจเมาส์อาจไม่ทำงาน</li>
+</ul>
+</section>
+
+</main></div>
+<script>
+document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>{
+ const t=b.parentElement.innerText.replace(/^copy\n?/,'');
+ navigator.clipboard.writeText(t).then(()=>{b.textContent='copied';setTimeout(()=>b.textContent='copy',1200)});
+});
+</script>
+</body>
+</html>

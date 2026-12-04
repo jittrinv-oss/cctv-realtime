@@ -1,0 +1,40 @@
+{
+  "device": 0,
+  "width": 1920,
+  "height": 1080,
+  "scale": 0.5,
+  "proc_fps": 8,
+  "view_w": 800,
+  "view_fps": 8,
+  "data_dir": "data",
+  "export_dir": "export",
+  "mouse": {
+    "enable": true,
+    "template": "cursor.png",
+    "match_th": 0.75,
+    "move_px": 3,
+    "hold_sec": 4.0,
+    "gap_sec": 0.6,
+    "auto_resume_sec": 0
+  },
+  "grid": {
+    "enable": true,
+    "ref": "grid_ref.png",
+    "diff_th": 25,
+    "auto_resume": true
+  },
+  "roi_setup": {
+    "history_sec": 30,
+    "idle_sec": 5
+  },
+  "channels": [],
+  "channel_default": {
+    "on_th": 12,
+    "off_th": 6,
+    "min_on": 2,
+    "min_off": 4,
+    "std_ct": 11.0,
+    "min_ct": 3.0,
+    "stop_th": 60.0
+  }
+}
