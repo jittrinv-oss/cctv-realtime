@@ -33,8 +33,11 @@ EV_FIELDS = ["date", "time", "event"]
 DFMT, TFMT = "%d/%m/%Y", "%H:%M:%S"
 
 
-def save_cfg():
-    json.dump(CFG, open(CFG_PATH, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+def save_cfg(config=None):
+    tmp = CFG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fp:
+        json.dump(CFG if config is None else config, fp, indent=2, ensure_ascii=False)
+    os.replace(tmp, CFG_PATH)
 
 
 def log_path(d): return os.path.join(DATA, f"log_{d:%Y%m%d}.csv")
@@ -141,23 +144,35 @@ class Channel:
 
     def update(self, roi, t, counting, freeze):
         if self.mode == "peak":
-            return self._red(t, counting) if self.m.step(roi, freeze) else None
+            red = self.m.step(roi, freeze)
+            if counting and self.last_t is not None and t - self.last_t >= self.stop_th:
+                rec = self._red(t, counting)
+                if not red:
+                    self.reset_cycle()
+                return rec
+            return self._red(t, counting) if red else None
         if not counting or freeze:
             self.reset_cycle()
             return None
         self.m.step(roi)
+        if self.completed and t - self.quiet_since >= self.stop_th:
+            now = datetime.now()
+            rec = self.record(now, "STOP")
+            rec.update(interval_s=round(t - self.last_t, 2), stop_s=round(t - self.quiet_since, 2))
+            self.last_t = self.last_wall = self.quiet_since = None
+            self.completed = False
+            if self.m.state == "ACTIVE":
+                self.last_t, self.last_wall = t, now
+            return rec
         if self.m.state == "ACTIVE":
             rec = None
             if self.last_t is None or self.completed:
                 now = datetime.now()
                 if self.completed:
                     interval = t - self.last_t
-                    idle = t - self.quiet_since
                     rec = self.record(now, "TIMING")
                     rec.update(interval_s=round(interval, 2), cycle_s=round(interval, 2),
                                over_std_s=round(interval - self.std, 2))
-                    if idle >= self.stop_th:
-                        rec["stop_s"] = round(idle, 2)
                 self.last_t, self.last_wall = t, now
                 self.completed = False
             self.quiet_since = None
@@ -178,7 +193,7 @@ class Channel:
         if self.last_t is None:
             self.last_t, self.last_wall = t, now; return None
         iv = t - self.last_t
-        if iv < self.min_ct: return None
+        if iv < self.min_ct and iv < self.stop_th: return None
         rec = {"date": now.strftime(DFMT), "station": self.name,
                "red_prev": self.last_wall.strftime(TFMT), "red_now": now.strftime(TFMT),
                "interval_s": round(iv, 2), "std_ct_s": self.std,
@@ -313,6 +328,14 @@ class Engine(threading.Thread):
             self.chs = [Channel(c) for c in CFG["channels"] if c.get("enable", True)]
         self.log_event(f"ROI DISABLE {name}")
 
+    def delete_station(self, name):
+        with self.lock:
+            remaining = [c for c in CFG["channels"] if c["name"] != name]
+            save_cfg(dict(CFG, channels=remaining))
+            CFG["channels"] = remaining
+            self.chs = [c for c in self.chs if c.name != name]
+        self.log_event(f"ROI DELETE {name}")
+
     def grid_ok(self, g):
         if self.grid_ref is None or self.grid_ref.shape != g.shape: return True
         if self.grid_mask is None:
@@ -390,7 +413,7 @@ def station_stats(name, std, rows):
     run_t = sum(cy) + sum(st)
     return {"station": name, "std_ct_s": std, "n_cycle": sum(r["type"] in ("CYCLE", "COUNT") for r in rows),
             "last_s": next((float(r["interval_s"]) for r in reversed(rows) if r["interval_s"] != ""), ""),
-            "avg_ct_s": round(statistics.mean(cy), 2) if cy else "",
+            "avg_ct_s": round(statistics.mean(cy) / 2, 2) if cy else "",
             "min_ct_s": min(cy) if cy else "", "max_ct_s": max(cy) if cy else "",
             "sd_ct_s": round(statistics.stdev(cy), 2) if len(cy) > 1 else "",
             "n_stop": len(stops), "stop_total_s": round(loss, 1), "stop_total_min": round(loss / 60, 1),
@@ -449,7 +472,7 @@ from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QShort
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
                                QListWidget, QAbstractItemView, QLineEdit, QComboBox, QGroupBox, QFrame,
-                               QSizePolicy, QTabWidget, QProgressBar)
+                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox)
 
 C_G, C_R, C_O, C_B, C_GR, C_N = "#2E7D32", "#C62828", "#EF6C00", "#1565C0", "#616161", "#1F3864"
 
@@ -589,7 +612,8 @@ class RoiSetup(QDialog):
     def __init__(self, app):
         super().__init__(app); self.app = app; e = self.e = app.e
         e.setup_mode(True); app.setup = self
-        self.setWindowTitle("ROI SETUP"); self.setWindowFlags(Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setWindowTitle("ROI SETUP"); self.setWindowFlags(Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
+                            Qt.WindowMinimizeButtonHint | Qt.WindowCloseButtonHint)
         scr = QApplication.primaryScreen().availableGeometry(); vw = CFG.get("view_w", 800)
         self.setGeometry(vw + 10, 50, max(540, scr.width() - vw - 20), min(880, scr.height() - 60))
         self.setStyleSheet("QLabel,QLineEdit,QComboBox,QPushButton{font-size:14px}")
@@ -599,6 +623,8 @@ class RoiSetup(QDialog):
         r1.addWidget(self._b(QLabel("สถานี")))
         self.cb = QComboBox(); self.cb.setMinimumWidth(130); r1.addWidget(self.cb)
         r1.addWidget(QLabel("ชื่อ")); self.name = QLineEdit(); self.name.setMaximumWidth(110); r1.addWidget(self.name)
+        self.delete_btn = btn("ลบสถานี", C_R, self.delete_station, 14, 40)
+        r1.addWidget(self.delete_btn)
         r1.addStretch(); L.addLayout(r1)
         self.info = QLabel(); self.info.setWordWrap(True); L.addWidget(self.info)
 
@@ -660,6 +686,7 @@ class RoiSetup(QDialog):
         self.cb.blockSignals(True); self.cb.clear()
         self.cb.addItems([c["name"] for c in CFG["channels"]] + [self.NEW]); self.cb.setCurrentText(current)
         self.cb.blockSignals(False)
+        self.delete_btn.setEnabled(current != self.NEW)
 
     def mode_changed(self, *_):
         self.ent["still_s"].setEnabled(self.mode.currentData() == "still")
@@ -675,6 +702,7 @@ class RoiSetup(QDialog):
         for k, en in self.ent.items(): en.setText(str(d.get(k, DEF[k])))
 
     def on_station(self, *_):
+        self.delete_btn.setEnabled(self.cb.currentText() != self.NEW)
         s = self.cb.currentText()
         if s == self.NEW:
             used = {c["name"] for c in CFG["channels"]}; n = 1
@@ -713,6 +741,7 @@ class RoiSetup(QDialog):
             self.push_th(); self.reset()
 
     def tick(self):
+        if self.isMinimized() or self.app.isMinimized() or not self.isVisible(): return
         t = self.e.test; self.graph.t = t
         if t:
             self.v_now.setText(f"{t.m.act:.1f}")
@@ -752,14 +781,35 @@ class RoiSetup(QDialog):
         self.e.apply_station(ch); self.reload_names(nm)
         self._info(f"✔ บันทึก {nm} แล้ว  → เลือก + NEW station เพื่อเพิ่มสถานีถัดไป", C_G)
 
+    def delete_station(self):
+        name = self.cb.currentText()
+        if name == self.NEW: return
+        answer = QMessageBox.question(self, "ลบสถานี", f"ลบสถานี {name} ออกจากการตั้งค่า? ข้อมูล CSV เดิมจะยังอยู่",
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes: return
+        try:
+            self.e.delete_station(name)
+        except OSError as error:
+            self._info(str(error), C_R)
+            return
+        self.reload_names(self.NEW)
+        self.on_station()
+        self.app.drag = None
+        self._info(f"ลบสถานี {name} แล้ว", C_G)
+
     def disable(self):
         s = self.cb.currentText()
         if s != self.NEW:
             self.e.disable_station(s); self._info(f"ปิด {s} แล้ว (ข้อมูลเดิมยังอยู่)", C_GR)
 
-    def closeEvent(self, ev):
-        self.timer.stop(); self.e.setup_mode(False); self.app.setup = None; self.app.drag = None
-        super().closeEvent(ev)
+    def done(self, result):
+        if self.app.setup is self:
+            self.timer.stop()
+            self.e.setup_mode(False)
+            self.app.setup = None
+            self.app.drag = None
+        super().done(result)
+        self.deleteLater()
 
 
 # ------------------------------------------------------------------ Main window
@@ -851,9 +901,18 @@ class App(QWidget):
         self.refresh()
 
     def open_setup(self):
-        if self.setup is None: RoiSetup(self)
+        if self.setup is None:
+            RoiSetup(self)
+            return
+        if self.setup.isMinimized():
+            self.setup.showNormal()
+        else:
+            self.setup.show()
+        self.setup.raise_()
+        self.setup.activateWindow()
 
     def draw(self):
+        if self.isMinimized(): return
         e = self.e; v = e.view
         if v is None: return
         v = v.copy(); H, W = v.shape[:2]
@@ -887,6 +946,7 @@ class App(QWidget):
         self.status.setStyleSheet(f"background:{color};color:white;font-size:15px;font-weight:bold;padding:6px 12px;border-radius:6px")
 
     def refresh(self):
+        if self.isMinimized(): return
         e = self.e
         if e.setup:
             self._status("■ ROI SETUP  (หยุดนับจริงชั่วคราว)", C_O)
