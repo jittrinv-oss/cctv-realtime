@@ -83,6 +83,9 @@ def norm_to_cell(nx0, ny0, nx1, ny1):
     return row * 4 + col + 1, roi
 
 
+DEF = dict(DEF, still_s=DEF.get("still_s", 2.0))
+
+
 class Motion:
     """ค่า Motion ของกรอบ = ค่าเฉลี่ยความต่างระหว่างเฟรม (0-255) กรองแบบ EMA
        + state machine เขียว/แดง (ใช้ทั้งการนับจริงและการทดสอบ)"""
@@ -120,17 +123,53 @@ class Channel:
         self.std = float(c.get("std_ct", DEF["std_ct"])); self.min_ct = float(c.get("min_ct", DEF["min_ct"]))
         self.stop_th = float(c.get("stop_th", DEF["stop_th"]))
         self.m = Motion(c["on_th"], c["off_th"], c.get("min_on", 2), c.get("min_off", 4))
-        self.last_t = None; self.last_wall = None
+        self.mode = c.get("count_mode", "peak")
+        self.still_s = float(c.get("still_s", DEF["still_s"]))
+        self.reset_cycle()
 
     @property
     def state(self): return self.m.state
 
     def roi_rect(self, W, H): return roi_to_px(self.c["cell"], self.c["roi"], W, H)
 
-    def reset_cycle(self): self.last_t = None; self.last_wall = None
+    def reset_cycle(self):
+        self.last_t = self.last_wall = self.quiet_since = None
+        self.completed = False
+        if self.mode == "peak": return
+        self.m.prev, self.m.act, self.m.state = None, 0.0, "IDLE"
+        self.m.on_cnt = self.m.off_cnt = 0
 
     def update(self, roi, t, counting, freeze):
-        return self._red(t, counting) if self.m.step(roi, freeze) else None
+        if self.mode == "peak":
+            return self._red(t, counting) if self.m.step(roi, freeze) else None
+        if not counting or freeze:
+            self.reset_cycle()
+            return None
+        self.m.step(roi)
+        if self.m.state == "ACTIVE":
+            rec = None
+            if self.last_t is None or self.completed:
+                now = datetime.now()
+                if self.completed:
+                    interval = t - self.last_t
+                    idle = t - self.quiet_since
+                    rec = self.record(now, "TIMING")
+                    rec.update(interval_s=round(interval, 2), cycle_s=round(interval, 2),
+                               over_std_s=round(interval - self.std, 2))
+                    if idle >= self.stop_th:
+                        rec["stop_s"] = round(idle, 2)
+                self.last_t, self.last_wall = t, now
+                self.completed = False
+            self.quiet_since = None
+            return rec
+        if self.last_t is None or self.completed:
+            return None
+        if self.quiet_since is None:
+            self.quiet_since = t
+        if t - self.quiet_since >= self.still_s:
+            self.completed = True
+            return self.record(datetime.now(), "COUNT")
+        return None
 
     def _red(self, t, counting):
         now = datetime.now()
@@ -151,22 +190,32 @@ class Channel:
         self.last_t, self.last_wall = t, now
         return rec
 
+    def record(self, now, kind):
+        return {"date": now.strftime(DFMT), "station": self.name,
+                "red_prev": self.last_wall.strftime(TFMT), "red_now": now.strftime(TFMT),
+                "interval_s": "", "std_ct_s": self.std, "type": kind,
+                "cycle_s": "", "over_std_s": "", "stop_s": ""}
 
-# ------------------------------------------------------------------ ROI test (setup mode)
+
 class RoiTest:
-    def __init__(self, cell, roi, on_th, off_th, min_on, min_off, min_ct):
+    def __init__(self, cell, roi, on_th, off_th, min_on, min_off, still_s, mode, min_ct):
         self.cell, self.roi = cell, roi
-        self.m = Motion(on_th, off_th, min_on, min_off); self.min_ct = min_ct
+        self.channel = Channel(dict(name="preview", cell=cell, roi=roi, on_th=on_th,
+                                    off_th=off_th, min_on=min_on, min_off=min_off, still_s=still_s, count_mode=mode, min_ct=min_ct))
+        self.m = self.channel.m
         self.hist = deque(maxlen=int(CFG["roi_setup"]["history_sec"] * CFG["proc_fps"]))
-        self.peak = 0.0; self.noise = None
+        self.noise = None
         self.idle_until = None; self.idle_vals = []
-        self.reds = []; self.intervals = []
+        self.reset_stats()
 
-    def set_th(self, on_th, off_th, min_on, min_off):
+    def set_th(self, on_th, off_th, min_on, min_off, still_s):
         self.m.on_th, self.m.off_th, self.m.min_on, self.m.min_off = on_th, off_th, min_on, min_off
+        self.channel.still_s = still_s
+        self.reset_stats()
 
     def reset_stats(self):
-        self.peak = 0.0; self.reds = []; self.intervals = []
+        self.channel.reset_cycle()
+        self.peak = 0.0; self.count = 0; self.intervals = []
 
     def start_idle(self, t):
         self.idle_until = t + CFG["roi_setup"]["idle_sec"]; self.idle_vals = []
@@ -174,7 +223,7 @@ class RoiTest:
     def step(self, gray, t):
         H, W = gray.shape
         x, y, w, h = roi_to_px(self.cell, self.roi, W, H)
-        red = self.m.step(gray[y:y + h, x:x + w])
+        rec = self.channel.update(gray[y:y + h, x:x + w], t, True, False)
         v = self.m.act; self.hist.append(v)
         if self.idle_until:
             self.idle_vals.append(v)
@@ -182,10 +231,10 @@ class RoiTest:
                 self.noise = round(max(self.idle_vals) if self.idle_vals else 0.0, 2); self.idle_until = None
         else:
             self.peak = max(self.peak, v)
-        if red:
-            if self.reds and t - self.reds[-1] < self.min_ct: return
-            if self.reds: self.intervals.append(round(t - self.reds[-1], 1))
-            self.reds.append(t)
+        if rec and rec["type"] in ("CYCLE", "COUNT"):
+            self.count += 1
+        if rec and rec["interval_s"] != "":
+            self.intervals.append(rec["interval_s"])
 
     def suggest(self):
         noise = self.noise if self.noise is not None else (float(np.percentile(self.hist, 20)) if self.hist else 0)
@@ -222,7 +271,9 @@ class Engine(threading.Thread):
         append_csv(ev_path(n.date()), EV_FIELDS, {"date": n.strftime(DFMT), "time": n.strftime(TFMT), "event": msg})
 
     def _reset_all(self):
-        for c in list(self.chs): c.reset_cycle()
+        with self.lock:
+            for c in self.chs: c.reset_cycle()
+            if self.test: self.test.channel.reset_cycle()
 
     def set_auto(self, reason):
         if reason != self.auto_reason:
@@ -304,8 +355,6 @@ class Engine(threading.Thread):
             vw = CFG.get("view_w", 800)
             self.view = cv2.resize(f, (vw, int(vw * f.shape[0] / f.shape[1])))
             gf = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-            tst = self.test
-            if tst: tst.step(gf, t)                              # ทดสอบกรอบ (ทำงานแม้ PAUSE)
             g = cv2.resize(gf, None, fx=sc, fy=sc)
             if g.mean() < 5: self.set_auto("NO SIGNAL"); continue
             if not self.grid_ok(g): self.set_auto("GRID"); continue
@@ -315,13 +364,18 @@ class Engine(threading.Thread):
             if self.auto_reason == "MOUSE" and ar > 0 and self.m_last_move and t - self.m_last_move >= ar:
                 self.set_auto("")
             H, W = gf.shape
-            with self.lock: chs = list(self.chs)
-            for c in chs:
-                x, y, w, h = c.roi_rect(W, H)
-                rec = c.update(gf[y:y + h, x:x + w], t, self.counting, self.mouse_moving)
-                if rec:
-                    with self.lock: self.records.append(rec)
-                    append_csv(log_path(self.today), FIELDS, rec)
+            with self.lock:
+                if self.test:
+                    if self.mouse_moving or self.auto_reason:
+                        self.test.channel.reset_cycle()
+                    else:
+                        self.test.step(gf, t)
+                for c in self.chs:
+                    x, y, w, h = c.roi_rect(W, H)
+                    rec = c.update(gf[y:y + h, x:x + w], t, self.counting, self.mouse_moving)
+                    if rec:
+                        append_csv(log_path(self.today), FIELDS, rec)
+                        self.records.append(rec)
 
     def summary(self):
         with self.lock: recs = list(self.records); chs = list(self.chs)
@@ -329,16 +383,17 @@ class Engine(threading.Thread):
 
 
 def station_stats(name, std, rows):
-    cy = [float(r["cycle_s"]) for r in rows if r["type"] == "CYCLE"]
+    cy = [float(r["cycle_s"]) for r in rows if r["type"] in ("CYCLE", "TIMING")]
     st = [float(r["interval_s"]) for r in rows if r["type"] == "STOP"]
-    loss = sum(float(r["stop_s"]) for r in rows if r["type"] == "STOP")
+    stops = [float(r["stop_s"]) for r in rows if r.get("stop_s") not in ("", None)]
+    loss = sum(stops)
     run_t = sum(cy) + sum(st)
-    return {"station": name, "std_ct_s": std, "n_cycle": len(cy),
-            "last_s": float(rows[-1]["interval_s"]) if rows else "",
+    return {"station": name, "std_ct_s": std, "n_cycle": sum(r["type"] in ("CYCLE", "COUNT") for r in rows),
+            "last_s": next((float(r["interval_s"]) for r in reversed(rows) if r["interval_s"] != ""), ""),
             "avg_ct_s": round(statistics.mean(cy), 2) if cy else "",
             "min_ct_s": min(cy) if cy else "", "max_ct_s": max(cy) if cy else "",
             "sd_ct_s": round(statistics.stdev(cy), 2) if len(cy) > 1 else "",
-            "n_stop": len(st), "stop_total_s": round(loss, 1), "stop_total_min": round(loss / 60, 1),
+            "n_stop": len(stops), "stop_total_s": round(loss, 1), "stop_total_min": round(loss / 60, 1),
             "measured_min": round(run_t / 60, 1),
             "stop_ratio_pct": round(loss / run_t * 100, 1) if run_t else ""}
 
@@ -557,25 +612,34 @@ class RoiSetup(QDialog):
         st.addWidget(btn("③ วัด Noise 5 s (ไม่มีชิ้นงาน)", C_N, self.idle, 14, 40))
         st.addWidget(btn("ล้าง Peak/ผลทดสอบ", C_GR, self.reset, 14, 40)); L.addLayout(st)
 
+        modes = QHBoxLayout()
+        modes.addWidget(QLabel("วิธีนับของสถานี"))
+        self.mode = QComboBox()
+        self.mode.addItem("Peak ถึง Peak (เดิม)", "peak")
+        self.mode.addItem("นับเมื่อนิ่งครบเวลา", "still")
+        modes.addWidget(self.mode)
+        L.addLayout(modes)
         gb = QGroupBox("Threshold (ใช้ทดสอบทันทีเมื่อแก้)"); g = QGridLayout(gb); self.ent = {}
         for i, (k, lab) in enumerate((("on_th", "on (แดง) >"), ("off_th", "off (เขียว) <"),
                                       ("min_on", "min_on เฟรม"), ("min_off", "min_off เฟรม"),
-                                      ("std_ct", "Std CT s"), ("stop_th", "STOP ≥ s"))):
+                                      ("std_ct", "Std CT s"), ("stop_th", "STOP ≥ s"),
+                                      ("still_s", "นิ่งเพื่อจบรอบ (วินาที)"))):
             g.addWidget(QLabel(lab), i // 3, (i % 3) * 2, Qt.AlignRight)
             en = QLineEdit(); en.setMaximumWidth(70); en.textEdited.connect(self.push_th)
             g.addWidget(en, i // 3, (i % 3) * 2 + 1); self.ent[k] = en
         self.sug = QLabel(); self.sug.setWordWrap(True); self.sug.setStyleSheet(f"color:{C_G}")
-        g.addWidget(self.sug, 2, 0, 1, 6)
-        g.addWidget(btn("④ ใช้ค่าแนะนำ", C_G, self.use_sug, 14, 38), 3, 0, 1, 3)
+        g.addWidget(self.sug, 3, 0, 1, 6)
+        g.addWidget(btn("④ ใช้ค่าแนะนำ", C_G, self.use_sug, 14, 38), 4, 0, 1, 3)
         L.addWidget(gb)
 
-        self.res = QLabel("ผลทดสอบ แดง→แดง: -"); self.res.setWordWrap(True); L.addWidget(self.res)
+        self.res = QLabel("ผลทดสอบการนับ: -"); self.res.setWordWrap(True); L.addWidget(self.res)
         L.addStretch()
         b = QHBoxLayout()
         b.addWidget(btn("⑤ ACCEPT", C_G, self.accept_roi, 18, 60))
         b.addWidget(btn("ปิดสถานีนี้", C_GR, self.disable, 15, 60))
         b.addWidget(btn("ปิด SETUP", C_R, self.close, 15, 60)); L.addLayout(b)
 
+        self.mode.currentIndexChanged.connect(self.mode_changed)
         self.cell = self.roi = None
         self.reload_names(self.NEW); self.cb.currentTextChanged.connect(self.on_station); self.on_station()
         self.timer = QTimer(self); self.timer.timeout.connect(self.tick); self.timer.start(250)
@@ -597,7 +661,17 @@ class RoiSetup(QDialog):
         self.cb.addItems([c["name"] for c in CFG["channels"]] + [self.NEW]); self.cb.setCurrentText(current)
         self.cb.blockSignals(False)
 
+    def mode_changed(self, *_):
+        self.ent["still_s"].setEnabled(self.mode.currentData() == "still")
+        if self.cell is not None:
+            self.set_roi(self.cell, self.roi)
+
     def _set(self, d):
+        self.station_min_ct = d.get("min_ct", DEF["min_ct"])
+        self.mode.blockSignals(True)
+        self.mode.setCurrentIndex(1 if d.get("count_mode") == "still" else 0)
+        self.mode.blockSignals(False)
+        self.ent["still_s"].setEnabled(self.mode.currentData() == "still")
         for k, en in self.ent.items(): en.setText(str(d.get(k, DEF[k])))
 
     def on_station(self, *_):
@@ -618,12 +692,12 @@ class RoiSetup(QDialog):
 
     def push_th(self, *_):
         if self.e.test:
-            self.e.test.set_th(self.num("on_th"), self.num("off_th"), int(self.num("min_on")), int(self.num("min_off")))
+            self.e.test.set_th(self.num("on_th"), self.num("off_th"), int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"))
 
     def set_roi(self, cell, roi):
         self.cell, self.roi = cell, roi
         self.e.test = RoiTest(cell, roi, self.num("on_th"), self.num("off_th"),
-                              int(self.num("min_on")), int(self.num("min_off")), DEF["min_ct"])
+                              int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"), self.mode.currentData(), self.station_min_ct)
         self._info(f"กรอบอยู่ช่อง CH{cell:02d}  →  ③ กดวัด Noise ตอนไม่มีชิ้นงาน แล้วรอชิ้นงานผ่าน 2-3 รอบ")
 
     def idle(self):
@@ -650,11 +724,11 @@ class RoiSetup(QDialog):
             s = t.suggest()
             self.sug.setText(f"แนะนำ: on = {s[0]}, off = {s[1]}   |   Peak/Noise = {s[2]}x → {s[3]}" if s
                              else "แนะนำ: ต้องมีค่า Noise และ Peak ก่อน")
-            iv = t.intervals[-8:]; txt = f"ผลทดสอบ: แดง {len(t.reds)} ครั้ง"
+            iv = t.intervals[-8:]; txt = f"ผลทดสอบ: นับแล้ว {t.count} รอบ"
             if iv:
-                txt += f"  |  แดง→แดง ล่าสุด: {', '.join(map(str, iv))} s  |  เฉลี่ย {statistics.mean(iv):.1f} s"
+                txt += f"  |  เริ่มถึงเริ่ม ล่าสุด: {', '.join(map(str, iv))} s  |  เฉลี่ย {statistics.mean(iv):.1f} s"
                 if min(iv) < self.num("std_ct") * 0.5:
-                    txt += "\n⚠ มีช่วงสั้นกว่าครึ่งของ Std CT → อาจแดงซ้ำ ลอง on_th สูงขึ้น / min_off มากขึ้น"
+                    txt += "\n⚠ มีช่วงสั้นกว่าครึ่งของ Std CT → ตรวจช่วงนิ่งกลางรอบและเวลานิ่งเพื่อจบรอบ"
             self.res.setText(txt)
         else:
             for w in (self.v_now, self.v_noise, self.v_peak, self.v_state): w.setText("-")
@@ -664,10 +738,15 @@ class RoiSetup(QDialog):
         if self.cell is None:
             self._info("ยังไม่ได้ลากกรอบ", C_R); return
         nm = self.name.text().strip() or "ST?"
-        ch = {"name": nm, "cell": self.cell, "roi": self.roi,
+        try:
+            still_s = float(self.ent["still_s"].text())
+            if not math.isfinite(still_s) or still_s <= 0: raise ValueError
+        except ValueError:
+            self._info("เวลานิ่งเพื่อจบรอบต้องเป็นจำนวนวินาทีที่มากกว่า 0", C_R); return
+        ch = {"count_mode": self.mode.currentData(), "still_s": still_s, "name": nm, "cell": self.cell, "roi": self.roi,
               "on_th": self.num("on_th"), "off_th": self.num("off_th"),
               "min_on": int(self.num("min_on")), "min_off": int(self.num("min_off")),
-              "std_ct": self.num("std_ct"), "min_ct": DEF["min_ct"], "stop_th": self.num("stop_th"), "enable": True}
+              "std_ct": self.num("std_ct"), "min_ct": self.station_min_ct, "stop_th": self.num("stop_th"), "enable": True}
         if ch["off_th"] >= ch["on_th"]:
             self._info("off ต้องน้อยกว่า on", C_R); return
         self.e.apply_station(ch); self.reload_names(nm)
