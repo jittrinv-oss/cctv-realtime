@@ -138,37 +138,47 @@ class Channel:
     def reset_cycle(self):
         self.last_t = self.last_wall = self.quiet_since = None
         self.completed = False
-        if self.mode == "peak": return
+        self.last_frame = self.paused_at = None
         self.m.prev, self.m.act, self.m.state = None, 0.0, "IDLE"
         self.m.on_cnt = self.m.off_cnt = 0
 
-    def update(self, roi, t, counting, freeze):
-        if self.mode == "peak":
-            red = self.m.step(roi, freeze)
-            if counting and self.last_t is not None and t - self.last_t >= self.stop_th:
-                rec = self._red(t, counting)
-                if not red:
-                    self.reset_cycle()
-                return rec
-            return self._red(t, counting) if red else None
-        if not counting or freeze:
+    def suspend(self):
+        if self.quiet_since is None:
             self.reset_cycle()
+        elif self.paused_at is None:
+            self.paused_at = self.last_frame
+            self.m.prev = None
+            self.m.on_cnt = self.m.off_cnt = 0
+
+    def update(self, roi, t, counting, freeze):
+        if not counting or freeze:
+            self.suspend()
             return None
-        self.m.step(roi)
-        if self.completed and t - self.quiet_since >= self.stop_th:
-            now = datetime.now()
-            rec = self.record(now, "STOP")
-            rec.update(interval_s=round(t - self.last_t, 2), stop_s=round(t - self.quiet_since, 2))
-            self.last_t = self.last_wall = self.quiet_since = None
-            self.completed = False
-            if self.m.state == "ACTIVE":
-                self.last_t, self.last_wall = t, now
-            return rec
+        if self.paused_at is not None:
+            gap = t - self.paused_at
+            self.quiet_since += gap
+            self.last_t += gap
+            self.paused_at = None
+        self.last_frame = t
+        red = self.m.step(roi)
+        if self.mode == "peak":
+            if red:
+                idle = t - self.quiet_since if self.quiet_since is not None else 0
+                self.quiet_since = None
+                return self._red(t, idle)
+            if self.m.state == "IDLE" and self.last_t is not None and self.quiet_since is None:
+                self.quiet_since = t
+            return None
         if self.m.state == "ACTIVE":
             rec = None
-            if self.last_t is None or self.completed:
+            idle = t - self.quiet_since if self.quiet_since is not None else 0
+            stopped = self.quiet_since is not None and idle >= self.stop_th
+            if self.last_t is None or self.completed or stopped:
                 now = datetime.now()
-                if self.completed:
+                if stopped:
+                    rec = self.record(now, "STOP")
+                    rec.update(interval_s=round(t - self.last_t, 2), stop_s=round(idle, 2))
+                elif self.completed:
                     interval = t - self.last_t
                     rec = self.record(now, "TIMING")
                     rec.update(interval_s=round(interval, 2), cycle_s=round(interval, 2),
@@ -186,22 +196,20 @@ class Channel:
             return self.record(datetime.now(), "COUNT")
         return None
 
-    def _red(self, t, counting):
+    def _red(self, t, idle):
         now = datetime.now()
-        if not counting:
-            self.reset_cycle(); return None
         if self.last_t is None:
             self.last_t, self.last_wall = t, now; return None
         iv = t - self.last_t
-        if iv < self.min_ct and iv < self.stop_th: return None
+        if iv < self.min_ct and idle < self.stop_th: return None
         rec = {"date": now.strftime(DFMT), "station": self.name,
                "red_prev": self.last_wall.strftime(TFMT), "red_now": now.strftime(TFMT),
                "interval_s": round(iv, 2), "std_ct_s": self.std,
                "type": "", "cycle_s": "", "over_std_s": "", "stop_s": ""}
-        if iv < self.stop_th:
+        if idle < self.stop_th:
             rec.update(type="CYCLE", cycle_s=round(iv, 2), over_std_s=round(iv - self.std, 2))
         else:
-            rec.update(type="STOP", stop_s=round(iv - self.std, 2))
+            rec.update(type="STOP", stop_s=round(idle, 2))
         self.last_t, self.last_wall = t, now
         return rec
 
@@ -213,19 +221,20 @@ class Channel:
 
 
 class RoiTest:
-    def __init__(self, cell, roi, on_th, off_th, min_on, min_off, still_s, mode, min_ct):
+    def __init__(self, cell, roi, on_th, off_th, min_on, min_off, still_s, mode, min_ct, stop_th):
         self.cell, self.roi = cell, roi
         self.channel = Channel(dict(name="preview", cell=cell, roi=roi, on_th=on_th,
-                                    off_th=off_th, min_on=min_on, min_off=min_off, still_s=still_s, count_mode=mode, min_ct=min_ct))
+                                    off_th=off_th, min_on=min_on, min_off=min_off, still_s=still_s, count_mode=mode, min_ct=min_ct, stop_th=stop_th))
         self.m = self.channel.m
         self.hist = deque(maxlen=int(CFG["roi_setup"]["history_sec"] * CFG["proc_fps"]))
         self.noise = None
         self.idle_until = None; self.idle_vals = []
         self.reset_stats()
 
-    def set_th(self, on_th, off_th, min_on, min_off, still_s):
+    def set_th(self, on_th, off_th, min_on, min_off, still_s, stop_th):
         self.m.on_th, self.m.off_th, self.m.min_on, self.m.min_off = on_th, off_th, min_on, min_off
         self.channel.still_s = still_s
+        self.channel.stop_th = stop_th
         self.reset_stats()
 
     def reset_stats(self):
@@ -270,6 +279,10 @@ class Engine(threading.Thread):
         self.chs = [Channel(c) for c in CFG["channels"] if c.get("enable", True)]
         self.today = datetime.now().date()
         self.records = read_csv(log_path(self.today))
+        self.used_names = set(CFG.get("retired_names", []))
+        for path in glob.glob(os.path.join(DATA, "log_*.csv")):
+            with open(path, newline="", encoding="utf-8-sig") as fp:
+                self.used_names.update(row["station"] for row in csv.DictReader(fp))
         self.manual_run = True; self.auto_reason = ""; self.setup = False
         self.mouse_moving = False; self.view = None; self.test = None
         m, g = CFG["mouse"], CFG["grid"]
@@ -285,9 +298,11 @@ class Engine(threading.Thread):
         n = datetime.now()
         append_csv(ev_path(n.date()), EV_FIELDS, {"date": n.strftime(DFMT), "time": n.strftime(TFMT), "event": msg})
 
-    def _reset_all(self):
+    def _reset_all(self, discard=False):
         with self.lock:
-            for c in self.chs: c.reset_cycle()
+            for c in self.chs:
+                if discard: c.reset_cycle()
+                else: c.suspend()
             if self.test: self.test.channel.reset_cycle()
 
     def set_auto(self, reason):
@@ -303,7 +318,7 @@ class Engine(threading.Thread):
 
     def user_reset(self):
         with self.lock: self.records = []
-        self._reset_all(); self.log_event("USER RESET (screen only)")
+        self._reset_all(discard=True); self.log_event("USER RESET (screen only)")
 
     def setup_mode(self, on):
         self.setup = on; self._reset_all()
@@ -314,10 +329,24 @@ class Engine(threading.Thread):
         """เพิ่มหรือแก้สถานี แล้วบันทึก config.json"""
         with self.lock:
             names = [c["name"] for c in CFG["channels"]]
-            if cfg_ch["name"] in names: CFG["channels"][names.index(cfg_ch["name"])] = cfg_ch
-            else: CFG["channels"].append(cfg_ch)
-            save_cfg()
-            self.chs = [Channel(c) for c in CFG["channels"] if c.get("enable", True)]
+            if cfg_ch["name"] not in names and cfg_ch["name"] in self.used_names:
+                raise ValueError("Station name already used: " + cfg_ch["name"])
+            configs = list(CFG["channels"])
+            if cfg_ch["name"] in names:
+                configs[names.index(cfg_ch["name"])] = cfg_ch
+            else:
+                configs.append(cfg_ch)
+            current = next((c for c in self.chs if c.name == cfg_ch["name"]), None)
+            replacement = Channel(cfg_ch)
+            if current and current.mode == replacement.mode and current.c["cell"] == cfg_ch["cell"] and current.c["roi"] == cfg_ch["roi"]:
+                replacement.last_t, replacement.last_wall = current.last_t, current.last_wall
+                replacement.quiet_since, replacement.completed = current.quiet_since, current.completed
+                replacement.last_frame, replacement.paused_at = current.last_frame, current.paused_at
+            save_cfg(dict(CFG, channels=configs))
+            CFG["channels"] = configs
+            active = {c.name: c for c in self.chs}
+            active[replacement.name] = replacement
+            self.chs = [active[c["name"]] for c in configs if c.get("enable", True)]
         self.log_event(f"ROI ACCEPT {cfg_ch['name']} cell={cfg_ch['cell']} on={cfg_ch['on_th']} off={cfg_ch['off_th']}")
 
     def disable_station(self, name):
@@ -325,13 +354,16 @@ class Engine(threading.Thread):
             for c in CFG["channels"]:
                 if c["name"] == name: c["enable"] = False
             save_cfg()
-            self.chs = [Channel(c) for c in CFG["channels"] if c.get("enable", True)]
+            self.chs = [c for c in self.chs if c.name != name]
         self.log_event(f"ROI DISABLE {name}")
 
     def delete_station(self, name):
         with self.lock:
             remaining = [c for c in CFG["channels"] if c["name"] != name]
-            save_cfg(dict(CFG, channels=remaining))
+            retired = sorted(set(CFG.get("retired_names", [])) | {name})
+            save_cfg(dict(CFG, channels=remaining, retired_names=retired))
+            CFG["retired_names"] = retired
+            self.used_names.add(name)
             CFG["channels"] = remaining
             self.chs = [c for c in self.chs if c.name != name]
         self.log_event(f"ROI DELETE {name}")
@@ -443,6 +475,11 @@ def export_dates(dates, station_names, std_map):
     for d in dates:
         rows += read_csv(log_path(d)); evs += read_csv(ev_path(d))
 
+    std_map = dict(std_map)
+    for row in rows:
+        std_map.setdefault(row["station"], row["std_ct_s"])
+    station_names = list(dict.fromkeys([*station_names, *std_map]))
+
     def wr(fn, fields, data):
         with open(os.path.join(folder, fn), "w", newline="", encoding="utf-8-sig") as fp:
             w = csv.DictWriter(fp, fieldnames=fields); w.writeheader(); w.writerows(data)
@@ -460,10 +497,14 @@ def export_dates(dates, station_names, std_map):
         wr(f"ct_{s}.csv", FIELDS, [r for r in rows if r["station"] == s])
     wr("events.csv", EV_FIELDS, evs)
     usb = [m for m in glob.glob("/media/*/*") if os.path.isdir(m)]
+    copied, failed = [], []
     for u in usb:
-        try: shutil.copytree(folder, os.path.join(u, os.path.basename(folder)))
-        except Exception: pass
-    return folder, len(rows), usb
+        try:
+            shutil.copytree(folder, os.path.join(u, os.path.basename(folder)))
+            copied.append(u)
+        except OSError as exc:
+            failed.append(f"{u}: {exc}")
+    return folder, len(rows), copied, failed
 
 
 # ================================================================== GUI (PySide6)
@@ -568,8 +609,9 @@ class ExportDialog(QDialog):
             self.msg.setText("ยังไม่ได้เลือกวันที่"); return
         missing = [d.strftime(DFMT) for d in dates if not os.path.exists(log_path(d))]
         stds = {c["name"]: float(c.get("std_ct", DEF["std_ct"])) for c in CFG["channels"]}
-        folder, n, usb = export_dates(dates, list(stds), stds)
+        folder, n, usb, failed = export_dates(dates, list(stds), stds)
         t = f"Export {len(dates)} วัน, {n} แถว -> {os.path.basename(folder)}" + (" + USB" if usb else "")
+        if failed: t += "\nUSB copy failed: " + "\n".join(failed)
         if missing: t += f"\n(ไม่มีข้อมูล: {', '.join(missing)})"
         self.msg.setStyleSheet(f"color:{C_G};font-size:14px"); self.msg.setText(t)
         self.app.msg.setText(t.split("\n")[0])
@@ -705,7 +747,7 @@ class RoiSetup(QDialog):
         self.delete_btn.setEnabled(self.cb.currentText() != self.NEW)
         s = self.cb.currentText()
         if s == self.NEW:
-            used = {c["name"] for c in CFG["channels"]}; n = 1
+            used = self.e.used_names | {c["name"] for c in CFG["channels"]}; n = 1
             while f"ST{n}" in used: n += 1
             self.name.setText(f"ST{n}"); self._set(DEF); self.cell = self.roi = None; self.e.test = None
             self._info("② ลากกรอบบนภาพ Live ด้านซ้าย ให้คลุมจุดที่ชิ้นงาน/แขนเครื่องผ่าน (เลี่ยงตัวหนังสือ OSD)")
@@ -720,12 +762,12 @@ class RoiSetup(QDialog):
 
     def push_th(self, *_):
         if self.e.test:
-            self.e.test.set_th(self.num("on_th"), self.num("off_th"), int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"))
+            self.e.test.set_th(self.num("on_th"), self.num("off_th"), int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"), self.num("stop_th"))
 
     def set_roi(self, cell, roi):
         self.cell, self.roi = cell, roi
         self.e.test = RoiTest(cell, roi, self.num("on_th"), self.num("off_th"),
-                              int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"), self.mode.currentData(), self.station_min_ct)
+                              int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"), self.mode.currentData(), self.station_min_ct, self.num("stop_th"))
         self._info(f"กรอบอยู่ช่อง CH{cell:02d}  →  ③ กดวัด Noise ตอนไม่มีชิ้นงาน แล้วรอชิ้นงานผ่าน 2-3 รอบ")
 
     def idle(self):
@@ -778,7 +820,15 @@ class RoiSetup(QDialog):
               "std_ct": self.num("std_ct"), "min_ct": self.station_min_ct, "stop_th": self.num("stop_th"), "enable": True}
         if ch["off_th"] >= ch["on_th"]:
             self._info("off ต้องน้อยกว่า on", C_R); return
-        self.e.apply_station(ch); self.reload_names(nm)
+        if nm != self.cb.currentText() and any(c["name"] == nm for c in CFG["channels"]):
+            self._info("Station name already in use: " + nm, C_R)
+            return
+        try:
+            self.e.apply_station(ch)
+        except (ValueError, OSError) as exc:
+            self._info(str(exc), C_R)
+            return
+        self.reload_names(nm)
         self._info(f"✔ บันทึก {nm} แล้ว  → เลือก + NEW station เพื่อเพิ่มสถานีถัดไป", C_G)
 
     def delete_station(self):
@@ -926,7 +976,16 @@ class App(QWidget):
             col = (0, 0, 255) if c.state == "ACTIVE" else (0, 255, 0)
             if not e.counting: col = (128, 128, 128)
             cv2.rectangle(v, (x, y), (x + w, y + h), col, 2)
-            el = f" {now - c.last_t:.0f}s" if (c.last_t and e.counting) else ""
+            el = ""
+            if e.counting:
+                started = c.last_t
+                idle_since = c.quiet_since
+                if idle_since is not None:
+                    elapsed = max(0, (c.paused_at if c.paused_at is not None else now) - idle_since)
+                    label = "STOP" if elapsed >= c.stop_th else "WAIT"
+                    el = f" {label} {int(elapsed)}s"
+                elif started is not None:
+                    el = f" {int(max(0, now - started))}s"
             cv2.putText(v, c.name + el, (x, max(12, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
         t = e.test
         if self.setup and t:
