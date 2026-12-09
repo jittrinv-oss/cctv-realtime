@@ -16,7 +16,7 @@ v1.1 (คงเดิม) : แสดง Live 16 ช่อง (ไม่บั�
 import cv2, json, csv, os, time, threading, glob, shutil, math, statistics
 from collections import deque
 import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(BASE, "config.json")
@@ -508,12 +508,12 @@ def export_dates(dates, station_names, std_map):
 
 
 # ================================================================== GUI (PySide6)
-from PySide6.QtCore import Qt, QTimer, QPointF
+from PySide6.QtCore import Qt, QTimer, QPointF, QDate, QRectF
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QShortcut, QKeySequence, QPolygonF
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
                                QListWidget, QAbstractItemView, QLineEdit, QComboBox, QGroupBox, QFrame,
-                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox)
+                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QScrollArea)
 
 C_G, C_R, C_O, C_B, C_GR, C_N = "#2E7D32", "#C62828", "#EF6C00", "#1565C0", "#616161", "#1F3864"
 
@@ -567,11 +567,30 @@ class VideoLabel(QLabel):
 
 
 # ------------------------------------------------------------------ Export dialog
+def scroll_content(parent):
+    scroll = QScrollArea(parent)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    content = QWidget()
+    scroll.setWidget(content)
+    return scroll, content
+
+
+def dialog_layout(dialog, width, height):
+    area = dialog.screen().availableGeometry()
+    dialog.resize(min(width, max(1, area.width() - 32)), min(height, max(1, area.height() - 64)))
+    outer = QVBoxLayout(dialog)
+    outer.setContentsMargins(0, 0, 0, 0)
+    scroll, content = scroll_content(dialog)
+    outer.addWidget(scroll)
+    return QVBoxLayout(content)
+
+
 class ExportDialog(QDialog):
     def __init__(self, app):
         super().__init__(app); self.app = app
-        self.setWindowTitle("Export CSV"); self.resize(540, 600); self.setModal(True)
-        L = QVBoxLayout(self)
+        self.setWindowTitle("Export CSV"); self.setModal(True)
+        L = dialog_layout(self, 540, 600)
         t = QLabel("เลือกวันที่ (กดได้หลายวัน)"); t.setStyleSheet("font-size:17px;font-weight:bold"); L.addWidget(t)
         self.lb = QListWidget(); self.lb.setSelectionMode(QAbstractItemView.MultiSelection)
         self.lb.setStyleSheet("font-size:16px")
@@ -656,10 +675,10 @@ class RoiSetup(QDialog):
         e.setup_mode(True); app.setup = self
         self.setWindowTitle("ROI SETUP"); self.setWindowFlags(Qt.Dialog | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
                             Qt.WindowMinimizeButtonHint | Qt.WindowCloseButtonHint)
-        scr = QApplication.primaryScreen().availableGeometry(); vw = CFG.get("view_w", 800)
-        self.setGeometry(vw + 10, 50, max(540, scr.width() - vw - 20), min(880, scr.height() - 60))
-        self.setStyleSheet("QLabel,QLineEdit,QComboBox,QPushButton{font-size:14px}")
-        L = QVBoxLayout(self)
+        self.setStyleSheet("QLabel,QLineEdit,QComboBox,QPushButton{font-size:13px}")
+        L = dialog_layout(self, 600, 760)
+        area = self.screen().availableGeometry()
+        self.move(area.right() - self.width() - 12, area.top() + 28)
 
         r1 = QHBoxLayout()
         r1.addWidget(self._b(QLabel("สถานี")))
@@ -863,6 +882,175 @@ class RoiSetup(QDialog):
 
 
 # ------------------------------------------------------------------ Main window
+ICT = timezone(timedelta(hours=7))
+
+
+class HourlyPlot(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.values = [None] * 24
+        self.setMinimumHeight(96)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setFont(QFont(self.font().family(), 8))
+        metrics = p.fontMetrics()
+        label_width = metrics.horizontalAdvance("08:00 +1") + 6
+        row_height = metrics.height() + 3
+        left, top = max(46, label_width / 2), 10
+        width = max(1, self.width() - left - label_width / 2)
+        spacing = width / 24
+        rows = min(25, math.ceil(label_width / spacing))
+        height = max(1, self.height() - top - rows * row_height - 2)
+        values = [v for v in self.values if v is not None]
+        scale = max(values or [20]) or 1
+        for tick in range(5):
+            y = top + height * (1 - tick / 4)
+            p.setPen(QColor("#deeaed"))
+            p.drawLine(QPointF(left, y), QPointF(left + width, y))
+            p.setPen(QColor("#365664"))
+            p.drawText(QRectF(0, y - 9, left - 5, 18), Qt.AlignRight | Qt.AlignVCenter,
+                       f"{scale * tick / 4:.3g}")
+        for hour in range(25):
+            x = left + width * hour / 24
+            p.setPen(QPen(QColor("#d4e1e5"), 1, Qt.DotLine))
+            p.drawLine(QPointF(x, top), QPointF(x, top + height))
+            p.setPen(QColor("#365664"))
+            label = "08:00 +1" if hour == 24 else f"{(8 + hour) % 24:02}:00"
+            label_y = top + height + 2 + (hour % rows) * row_height
+            p.drawText(QRectF(x - label_width / 2, label_y, label_width, row_height), Qt.AlignCenter, label)
+        for hour, value in enumerate(self.values):
+            if value is not None:
+                h = max(1, height * value / scale)
+                p.fillRect(QRectF(left + (hour + 0.15) * width / 24, top + height - h,
+                                  width * 0.7 / 24, h), QColor("#008477"))
+        if not values:
+            p.setPen(QColor("#466270"))
+            p.drawText(QRectF(left, top, width, height), Qt.AlignCenter, "ยังไม่มีข้อมูลเวลารอบในช่วงเวลานี้")
+        p.end()
+
+
+class CycleHistory(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.signature = None
+        self.follow = True
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 3, 4, 2)
+        layout.setSpacing(3)
+        nav = QHBoxLayout()
+        nav.addWidget(QLabel("สถานี"))
+        self.station = QComboBox()
+        self.station.addItem("ทุกสถานี", None)
+        self.station.setMinimumContentsLength(6)
+        self.station.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        nav.addWidget(self.station)
+        nav.addStretch()
+        self.date = QDateEdit()
+        self.date.setDisplayFormat("dd/MM/yyyy")
+        self.date.setCalendarPopup(True)
+        self.date.setMinimumHeight(34)
+        self.station.setMinimumHeight(34)
+        for label, offset in [("‹", -1), ("›", 1)]:
+            button = QPushButton(label)
+            button.setMinimumSize(36, 34)
+            button.setStyleSheet("font-size:18px")
+            button.setAccessibleName("วันก่อนหน้า" if offset < 0 else "วันถัดไป")
+            button.clicked.connect(lambda checked=False, n=offset: self.date.setDate(self.date.date().addDays(n)))
+            nav.addWidget(button)
+            if offset == -1:
+                nav.addWidget(self.date)
+            else:
+                self.next_button = button
+        current = QPushButton("วันนี้")
+        current.setMinimumSize(52, 34)
+        current.clicked.connect(self.go_current)
+        nav.addWidget(current)
+        layout.addLayout(nav)
+        self.summary = QLabel()
+        layout.addWidget(self.summary)
+        self.plot = HourlyPlot()
+        layout.addWidget(self.plot, 1)
+        self.period = QLabel()
+        layout.addWidget(self.period)
+        self.date.dateChanged.connect(self.select_day)
+        self.station.currentIndexChanged.connect(self.refresh)
+        self.go_current()
+
+    def select_day(self):
+        self.follow = False
+        self.refresh()
+
+    def go_current(self):
+        self.follow = True
+        self.refresh()
+
+    def refresh(self):
+        today = datetime.now(ICT).date()
+        current = QDate(today.year, today.month, today.day)
+        self.date.blockSignals(True)
+        self.date.setMaximumDate(current)
+        if self.follow:
+            self.date.setDate(current)
+        self.date.blockSignals(False)
+        self.next_button.setEnabled(self.date.date() < current)
+        day = self.date.date().toPython()
+        start = datetime(day.year, day.month, day.day, 8, tzinfo=ICT)
+        end = start + timedelta(days=1)
+        # Log filenames and timestamps use the capture computer's local time.
+        first = start.astimezone().date()
+        last = (end - timedelta(seconds=1)).astimezone().date()
+        paths = [log_path(first + timedelta(days=i)) for i in range((last - first).days + 1)]
+        try:
+            stamps = [os.stat(path) if os.path.exists(path) else None for path in paths]
+            configured = tuple(c["name"] for c in CFG["channels"])
+            selected = self.station.currentData()
+            signature = (day, selected, configured, [(st.st_size, st.st_mtime_ns) if st else None for st in stamps])
+            if signature == self.signature:
+                return
+            rows = [row for path in paths for row in read_csv(path)]
+        except OSError:
+            self.summary.setText("อ่านประวัติไม่ได้ กำลังลองอีกครั้ง")
+            self.signature = None
+            self.plot.values = [None] * 24
+            self.plot.update()
+            self.period.clear()
+            return
+        names = sorted(set(configured) | {r["station"] for r in rows if r.get("station")})
+        if names != [self.station.itemData(i) for i in range(1, self.station.count())]:
+            self.station.blockSignals(True)
+            self.station.clear()
+            self.station.addItem("ทุกสถานี", None)
+            for name in names:
+                self.station.addItem(name, name)
+            self.station.setCurrentIndex(max(0, self.station.findData(selected)) if selected else 0)
+            self.station.blockSignals(False)
+            selected = self.station.currentData()
+        buckets = [[] for _ in range(24)]
+        count = 0
+        for row in rows:
+            try:
+                stamp = datetime.strptime(row["date"] + " " + row["red_now"], DFMT + " " + TFMT).astimezone(ICT)
+                if not start <= stamp < end or (selected and row.get("station") != selected):
+                    continue
+                count += row["type"] in ("CYCLE", "COUNT")
+                if row["type"] in ("CYCLE", "TIMING"):
+                    # Match the Avg CT convention in station_stats.
+                    seconds = float(row["cycle_s"]) / 2
+                    if 0 <= seconds < float("inf"):
+                        buckets[int((stamp - start).total_seconds() // 3600)].append(seconds)
+            except (TypeError, KeyError, ValueError):
+                continue
+        samples = [v for bucket in buckets for v in bucket]
+        mean = f"{statistics.mean(samples):.2f}" if samples else "—"
+        self.summary.setText(f"เวลารอบเฉลี่ยรายชั่วโมง (วินาที)     ·     {count} รอบ     ·     เฉลี่ย {mean} วินาที")
+        self.plot.values = [statistics.mean(bucket) if bucket else None for bucket in buckets]
+        self.plot.update()
+        self.period.setText(f"{start:%d/%m/%Y} 08:00  –  {end:%d/%m/%Y} 08:00 · เวลาไทย")
+        self.signature = signature
+
+
 class App(QWidget):
     COLS = (("station", "St."), ("last_s", "Last"), ("avg_ct_s", "Avg CT"), ("std_ct_s", "Std"),
             ("n_cycle", "N"), ("n_stop", "Stop"), ("stop_total_min", "Stop min"))
@@ -872,62 +1060,88 @@ class App(QWidget):
         self.setWindowTitle("CCTV Cycle Time v1.4 (PySide6)")
         self.setObjectName("dashboard")
         self.setStyleSheet("""
-            QWidget#dashboard { background:#edf2f5; color:#172e39; }
-            QFrame#controls, QTabWidget::pane { background:white; border:1px solid #cbd7de; border-radius:9px; }
-            QTabBar::tab { padding:7px 16px; color:#445963; background:#dde6eb; }
-            QTabBar::tab:selected { background:white; color:#00695e; border-bottom:3px solid #008575; }
+            QWidget#dashboard { background:#eaf0f2; color:#123343; }
+            QFrame#controls, QFrame#history { background:white; border:1px solid #c5d7e2; border-radius:7px; }
+            QFrame#controls QLabel#sectionTitle { color:#12394a; font-size:20px; font-weight:bold; padding-bottom:3px; }
+            QLabel#sectionTitle { color:#14384a; font-size:15px; font-weight:bold; }
+            QTabWidget::pane { background:white; border:0; border-top:1px solid #d5e2e8; }
+            QTabBar::tab { min-height:24px; padding:3px 8px; color:#345261; background:white; }
+            QTabBar::tab:selected { background:#e1f1ed; color:#006b61; border-radius:5px; }
             QTableWidget { background:white; color:#203944; alternate-background-color:#f3f7f8; border:0; }
-            QHeaderView::section { background:#e8eff2; color:#324c59; padding:5px; border:0; }
+            QHeaderView::section { background:#f2f7f8; color:#324c59; padding:4px; border:0; }
         """)
         L = QVBoxLayout(self)
-        L.setContentsMargins(14, 10, 14, 10)
-        L.setSpacing(9)
+        L.setContentsMargins(6, 4, 6, 8)
+        L.setSpacing(6)
         header = QHBoxLayout()
         title = QLabel("CCTV  /  Cycle Time")
-        title.setStyleSheet("color:#173746;font-size:21px;font-weight:bold")
+        title.setStyleSheet("color:#123343;font-size:18px;font-weight:bold")
         header.addWidget(title)
         header.addStretch()
         self.status = QLabel()
+        self.status.setWordWrap(True)
         header.addWidget(self.status)
         L.addLayout(header)
         self.video = VideoLabel(self)
-        L.addWidget(self.video, 3)
+        L.addWidget(self.video, 60)
         body = QHBoxLayout()
-        body.setSpacing(12)
-        L.addLayout(body, 2)
+        body.setSpacing(5)
+        body_scroll, body_content = scroll_content(self)
+        body.setContentsMargins(0, 0, 0, 0)
+        body_content.setLayout(body)
+        L.addWidget(body_scroll, 40)
+
         controls = QFrame()
         controls.setObjectName("controls")
-        body.addWidget(controls, 2)
+        body.addWidget(controls, 27)
         panel = QVBoxLayout(controls)
+        panel.setContentsMargins(10, 7, 10, 8)
+        panel.setSpacing(6)
+        panel.setAlignment(Qt.AlignVCenter)
         heading = QLabel("ควบคุมการทำงาน")
-        heading.setStyleSheet("font-size:17px;font-weight:bold;color:#173746")
+        heading.setObjectName("sectionTitle")
+        heading.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         panel.addWidget(heading)
-        g = QGridLayout()
-        g.setSpacing(7)
-        panel.addLayout(g)
         actions = [
-            ("เริ่มนับ", "#146B43", self.e.user_start),
-            ("พักการนับ", "#995000", self.e.user_pause),
-            ("รีเซ็ต", "#AC3441", self.e.user_reset),
-            ("ส่งออก CSV", "#205DA1", lambda: ExportDialog(self).exec()),
-            ("ตั้งค่าพื้นที่ตรวจจับ (ROI)", "#70469A", self.open_setup),
+            ("ตั้งค่าพื้นที่ตรวจจับ (ROI)", "#783bd2", "white", self.open_setup),
+            ("ส่งออก CSV", "#006bc4", "white", lambda: ExportDialog(self).exec()),
+            ("รีเซ็ต", "#ca2843", "white", self.e.user_reset),
+            ("พักการนับ", "#ffb524", "#382200", self.e.user_pause),
+            ("เริ่มนับ", "#008046", "white", self.e.user_start),
         ]
-        for i, (label, color, callback) in enumerate(actions):
-            button = btn(label, color, callback, 15, 36)
+        for label, background, foreground, callback in actions:
+            button = QPushButton(label)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            button.setMinimumHeight(36)
+            button.setMaximumHeight(46)
             button.setCursor(Qt.PointingHandCursor)
-            button.setStyleSheet(button.styleSheet() +
-                "QPushButton:hover{border:2px solid #a5cdd1} QPushButton:focus{border:2px solid #66c9bb}")
-            g.addWidget(button, i // 2, i % 2, 1, 2 if i == 4 else 1)
-        panel.addStretch()
+            button.setStyleSheet(
+                f"QPushButton{{background:{background};color:{foreground};border:1px solid transparent;"
+                "border-radius:5px;text-align:center;padding:3px 9px;font-size:14px;font-weight:bold}"
+                "QPushButton:hover,QPushButton:focus{border-color:#446574}"
+                "QPushButton:pressed{border-color:#146745}"
+            )
+            button.clicked.connect(callback)
+            panel.addWidget(button, 1)
+
+        history = QFrame()
+        history.setObjectName("history")
+        body.addWidget(history, 73)
+        history_layout = QVBoxLayout(history)
+        history_layout.setContentsMargins(6, 4, 6, 4)
+        history_layout.setSpacing(2)
+        history_title = QLabel("สรุปเวลารอบ")
+        history_title.setObjectName("sectionTitle")
+        history_layout.addWidget(history_title)
         tabs = QTabWidget()
-        body.addWidget(tabs, 5)
+        history_layout.addWidget(tabs)
         self.chart = QTableWidget(0, 2)
         self.chart.setHorizontalHeaderLabels(["สถานี", "เวลารอบเฉลี่ย (วินาที)"])
         self.chart.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.chart.verticalHeader().hide()
         self.chart.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.chart.setSelectionMode(QAbstractItemView.NoSelection)
-        self.chart.setStyleSheet("QProgressBar{background:#eef2f6;border:0;text-align:center;color:#102033} QProgressBar::chunk{background:#80bfff}")
+        self.chart.setStyleSheet("QProgressBar{background:#eef2f6;border:0;text-align:center;color:#102033} QProgressBar::chunk{background:#7bcac0;border-radius:3px}")
         tabs.addTab(self.chart, "กราฟเวลารอบ")
 
         self.tv = QTableWidget(0, len(self.COLS))
@@ -940,6 +1154,10 @@ class App(QWidget):
             table.setAlternatingRowColors(True)
         self.tv.verticalHeader().setDefaultSectionSize(34)
         tabs.addTab(self.tv, "ตารางข้อมูล")
+        self.history = CycleHistory()
+        tabs.addTab(self.history, "ประวัติเวลารอบ")
+        tabs.setCurrentWidget(self.history)
+        tabs.currentChanged.connect(lambda: self.history.refresh() if self.history.isVisible() else None)
         self.msg = QLabel("")
         self.msg.setStyleSheet("color:#007668;font-size:14px")
         self.msg.hide()
@@ -1002,7 +1220,7 @@ class App(QWidget):
 
     def _status(self, text, color):
         self.status.setText(text.strip())
-        self.status.setStyleSheet(f"background:{color};color:white;font-size:15px;font-weight:bold;padding:6px 12px;border-radius:6px")
+        self.status.setStyleSheet(f"background:{color};color:white;font-size:13px;font-weight:bold;padding:3px 9px;border-radius:5px")
 
     def refresh(self):
         if self.isMinimized(): return
@@ -1016,6 +1234,8 @@ class App(QWidget):
             hint = {"MOUSE": "เมาส์ขยับที่จอหลัก กด START เพื่อนับต่อ", "GRID": "จอหลักไม่ได้อยู่หน้า 16 ช่อง",
                     "NO SIGNAL": "ไม่มีสัญญาณภาพ", "USER": "หยุดโดยผู้ใช้"}[why]
             self._status(f"พักการนับ  ·  {hint}", C_R)
+        if self.history.isVisible():
+            self.history.refresh()
         rows = e.summary(); self.tv.setRowCount(len(rows))
         self.chart.setRowCount(max(1, len(rows)))
         if not rows:
@@ -1047,7 +1267,7 @@ class App(QWidget):
 if __name__ == "__main__":
     import sys
     qapp = QApplication(sys.argv)
-    qapp.setFont(QFont("Noto Sans Thai", 11))
+    qapp.setFont(QFont("Noto Sans Thai", 9))
     eng = Engine(); eng.start()
-    w = App(eng); w.showFullScreen()
+    w = App(eng); w.showMaximized()
     sys.exit(qapp.exec())
