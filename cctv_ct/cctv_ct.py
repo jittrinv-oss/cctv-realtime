@@ -222,6 +222,7 @@ class Channel:
 
 class RoiTest:
     def __init__(self, cell, roi, on_th, off_th, min_on, min_off, still_s, mode, min_ct, stop_th):
+        self.rgb = None
         self.cell, self.roi = cell, roi
         self.channel = Channel(dict(name="preview", cell=cell, roi=roi, on_th=on_th,
                                     off_th=off_th, min_on=min_on, min_off=min_off, still_s=still_s, count_mode=mode, min_ct=min_ct, stop_th=stop_th))
@@ -272,6 +273,44 @@ class RoiTest:
 
 
 # ------------------------------------------------------------------ engine
+class StationActivity:
+    """Store observed intervals; a missing interval means the station was not observed."""
+    def __init__(self):
+        self.path = os.path.join(DATA, "station_activity.sqlite3")
+        self.connection = None
+        self.current = {}
+        self.last_frame = None
+        self.last_flush = 0
+
+    def observe(self, now, states):
+        import sqlite3
+        if self.connection is None:
+            if not states:
+                return
+            self.connection = sqlite3.connect(self.path)
+            self.connection.execute("CREATE TABLE IF NOT EXISTS activity "
+                                    "(id INTEGER PRIMARY KEY, station TEXT, start REAL, end REAL, running INTEGER)")
+            self.connection.execute("CREATE INDEX IF NOT EXISTS activity_end ON activity(end)")
+        db = self.connection
+        gap = self.last_frame is not None and not 0 <= now - self.last_frame <= max(3, 3 / CFG["proc_fps"])
+        flush = now - self.last_flush >= 15
+        with db:
+            for name, (key, previous) in list(self.current.items()):
+                if gap or states.get(name) != previous:
+                    db.execute("UPDATE activity SET end=? WHERE id=?", (self.last_frame, key))
+                    del self.current[name]
+            for name, state in states.items():
+                if name not in self.current:
+                    row = db.execute("INSERT INTO activity(station,start,end,running) VALUES(?,?,?,?)",
+                                     (name, now, now, int(state)))
+                    self.current[name] = (row.lastrowid, state)
+                elif flush:
+                    db.execute("UPDATE activity SET end=? WHERE id=?", (now, self.current[name][0]))
+        if flush:
+            self.last_flush = now
+        self.last_frame = now
+
+
 class Engine(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
@@ -392,6 +431,8 @@ class Engine(threading.Thread):
         return self.mouse_moving and t - self.m_start >= m["hold_sec"]
 
     def run(self):
+        activity = StationActivity()
+        idle_since = {}
         cap = None; nxt = 0; per = 1.0 / CFG["proc_fps"]; sc = CFG["scale"]
         while True:
             if cap is None or not cap.isOpened():
@@ -401,6 +442,8 @@ class Engine(threading.Thread):
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             ok, f = cap.read(); t = time.monotonic()
             if not ok:
+                idle_since.clear()
+                activity.observe(time.time(), {})
                 self.set_auto("NO SIGNAL"); cap.release(); cap = None; time.sleep(1); continue
             if t < nxt: continue
             nxt = t + per
@@ -411,26 +454,45 @@ class Engine(threading.Thread):
             self.view = cv2.resize(f, (vw, int(vw * f.shape[0] / f.shape[1])))
             gf = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
             g = cv2.resize(gf, None, fx=sc, fy=sc)
-            if g.mean() < 5: self.set_auto("NO SIGNAL"); continue
-            if not self.grid_ok(g): self.set_auto("GRID"); continue
+            if g.mean() < 5 or not self.grid_ok(g):
+                idle_since.clear()
+                activity.observe(time.time(), {})
+                self.set_auto("NO SIGNAL" if g.mean() < 5 else "GRID")
+                continue
             if self.auto_reason in ("GRID", "NO SIGNAL") and CFG["grid"]["auto_resume"]: self.set_auto("")
             if self.mouse_update(g, t) and self.auto_reason != "MOUSE": self.set_auto("MOUSE")
             ar = CFG["mouse"]["auto_resume_sec"]
             if self.auto_reason == "MOUSE" and ar > 0 and self.m_last_move and t - self.m_last_move >= ar:
                 self.set_auto("")
+            states = {}
             H, W = gf.shape
             with self.lock:
                 if self.test:
                     if self.mouse_moving or self.auto_reason:
                         self.test.channel.reset_cycle()
                     else:
-                        self.test.step(gf, t)
+                        test = self.test
+                        x, y, w, h = roi_to_px(test.cell, test.roi, W, H)
+                        patch = f[y:y + h, x:x + w]
+                        test.rgb = tuple(round(v) for v in cv2.mean(patch)[:3][::-1]) if patch.size else None
+                        test.step(gf, t)
                 for c in self.chs:
                     x, y, w, h = c.roi_rect(W, H)
                     rec = c.update(gf[y:y + h, x:x + w], t, self.counting, self.mouse_moving)
+                    if self.counting and not self.mouse_moving:
+                        if c.state == "ACTIVE" or c.last_t is not None:
+                            states[c.name] = c.quiet_since is None or t - c.quiet_since < c.stop_th
+                        else:
+                            if c.name not in idle_since:
+                                idle_since[c.name] = t
+                            if t - idle_since[c.name] >= c.stop_th:
+                                states[c.name] = False
                     if rec:
                         append_csv(log_path(self.today), FIELDS, rec)
                         self.records.append(rec)
+                idle_since = {c.name: idle_since[c.name] for c in self.chs
+                              if c.name in idle_since and c.last_t is None and self.counting and not self.mouse_moving}
+            activity.observe(time.time(), states)
 
     def summary(self):
         with self.lock: recs = list(self.records); chs = list(self.chs)
@@ -444,7 +506,7 @@ def station_stats(name, std, rows):
     loss = sum(stops)
     run_t = sum(cy) + sum(st)
     return {"station": name, "std_ct_s": std, "n_cycle": sum(r["type"] in ("CYCLE", "COUNT") for r in rows),
-            "last_s": next((float(r["interval_s"]) for r in reversed(rows) if r["interval_s"] != ""), ""),
+            "last_s": cy[-1] if cy else "",
             "avg_ct_s": round(statistics.mean(cy) / 2, 2) if cy else "",
             "min_ct_s": min(cy) if cy else "", "max_ct_s": max(cy) if cy else "",
             "sd_ct_s": round(statistics.stdev(cy), 2) if len(cy) > 1 else "",
@@ -693,6 +755,8 @@ class RoiSetup(QDialog):
         self.v_now = self._big(big, "Motion ตอนนี้"); self.v_noise = self._big(big, "Noise (นิ่ง)")
         self.v_peak = self._big(big, "Peak (ชิ้นงาน)"); self.v_state = self._big(big, "สถานะ")
         L.addLayout(big)
+        self.rgb_label = QLabel("Detect RGB · —")
+        L.addWidget(self.rgb_label)
         self.graph = Graph(); L.addWidget(self.graph)
 
         st = QHBoxLayout()
@@ -804,6 +868,8 @@ class RoiSetup(QDialog):
     def tick(self):
         if self.isMinimized() or self.app.isMinimized() or not self.isVisible(): return
         t = self.e.test; self.graph.t = t
+        rgb = t.rgb if t and not self.e.auto_reason and not self.e.mouse_moving else None
+        self.rgb_label.setText("Detect RGB · " + ("R {}   G {}   B {}".format(*rgb) if rgb else "—"))
         if t:
             self.v_now.setText(f"{t.m.act:.1f}")
             self.v_noise.setText("วัด..." if t.idle_until else ("-" if t.noise is None else f"{t.noise:.1f}"))
@@ -885,49 +951,208 @@ class RoiSetup(QDialog):
 ICT = timezone(timedelta(hours=7))
 
 
-class HourlyPlot(QWidget):
+class StationTimeline(QWidget):
+    TRACK_HEIGHT = 32
+    ROW_HEIGHT = 40
+
     def __init__(self):
         super().__init__()
-        self.values = [None] * 24
-        self.setMinimumHeight(96)
+        self.names = []
+        self.intervals = {}
+        self.origin = 0
+        self.fit_tracks()
+
+    def refresh(self, names):
+        import sqlite3
+        now = datetime.now(ICT)
+        start = (now - timedelta(hours=8)).replace(hour=8, minute=0, second=0, microsecond=0)
+        self.origin = start.timestamp()
+        self.names = names
+        self.intervals = {name: [] for name in names}
+        path = os.path.join(DATA, "station_activity.sqlite3")
+        if names and os.path.isfile(path):
+            db = sqlite3.connect(path, timeout=0.1)
+            try:
+                for name, begin, end, running in db.execute(
+                    "SELECT station,start,end,running FROM activity WHERE end>=? AND start<? ORDER BY id",
+                    (self.origin, self.origin + 86400)):
+                    if name in self.intervals:
+                        self.intervals[name].append((begin, end, running))
+            except sqlite3.OperationalError as exc:
+                self.setToolTip(str(exc))
+            finally:
+                db.close()
+        self.fit_tracks()
+        self.update()
+
+    def fit_tracks(self):
+        fm = self.fontMetrics()
+        self.axis_height = fm.height() + 10
+        self.label_margin = (fm.horizontalAdvance("08:00 +1") + 1) // 2 + 4
+        self.name_width = min(160, max([48] + [fm.horizontalAdvance(n) + 8 for n in self.names]))
+        left = max(self.name_width, self.label_margin)
+        spacing = fm.horizontalAdvance("08:00 +1") + 6
+        self.setMinimumSize(left + 24 * spacing + self.label_margin,
+                            self.axis_height + self.ROW_HEIGHT * max(1, len(self.names)))
+
+    def track_geometry(self):
+        left = max(self.name_width, self.label_margin)
+        return left, max(1, self.width() - left - self.label_margin)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return super().mousePressEvent(event)
+        x, y = event.position().x(), event.position().y() - self.axis_height
+        left, width = self.track_geometry()
+        row = int(y // self.ROW_HEIGHT)
+        if 0 <= row < len(self.names) and y % self.ROW_HEIGHT <= self.TRACK_HEIGHT and left <= x <= left + width:
+            self.show_intervals(self.names[row], self.origin + (x - left) * 86400 / width)
+
+    def show_intervals(self, name, stamp):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"การทำงานของสถานี · {name}")
+        area = self.screen().availableGeometry()
+        dialog.resize(min(780, area.width()-24), min(470, area.height()-50))
+        layout = QVBoxLayout(dialog)
+        clicked = datetime.fromtimestamp(stamp, ICT)
+        heading = QLabel(f"{name}   ·   ประวัติการทำงาน")
+        heading.setTextFormat(Qt.PlainText)
+        heading.setStyleSheet("font-size:19px;font-weight:bold;color:#163744")
+        layout.addWidget(heading)
+        layout.addWidget(QLabel(f"จุดที่คลิก  {clicked:%d/%m/%Y  %H:%M:%S} น.  (เวลาไทย)"))
+        summary = QLabel("ไม่มีข้อมูลการทำงาน ณ จุดที่คลิก")
+        summary.setWordWrap(True)
+        summary.setStyleSheet("background:#edf3f5;color:#173746;padding:8px;font-size:15px;font-weight:bold")
+        layout.addWidget(summary)
+        table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(["สถานะ", "วันที่เริ่ม", "เวลาเริ่ม", "บันทึกถึง", "ระยะเวลา"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.horizontalHeader().setMinimumSectionSize(84)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(30)
+        table.setWordWrap(False)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.setStyleSheet("QTableWidget{background:white;alternate-background-color:#f4f7f8;color:#173746;"
+                            "selection-background-color:#d4e8fc;selection-color:#14324a}"
+                            "QHeaderView::section{background:#e8eff2;color:#264955;padding:4px;border:0}")
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        layout.addWidget(table)
+        selected = None
+        descriptions = []
+        for begin, end, running in self.intervals[name]:
+            begin = max(begin, self.origin)
+            end = min(end, self.origin + 86400)
+            if end <= begin:
+                continue
+            row = table.rowCount()
+            table.insertRow(row)
+            first, last = (datetime.fromtimestamp(v, ICT) for v in (begin, end))
+            seconds = int(end - begin)
+            duration = " ".join(text for number, text in (
+                (seconds//3600, f"{seconds//3600} ชม."), (seconds//60%60, f"{seconds//60%60} นาที"),
+                (seconds%60, f"{seconds%60} วิ.")) if number) or "0 วิ."
+            status = "ทำงาน" if running else "หยุด"
+            until = last.strftime("%H:%M:%S") + (" (+1)" if first.date() != last.date() else "")
+            descriptions.append(f"{status}ตั้งแต่ {first:%d/%m %H:%M:%S}   ·   บันทึกถึง {last:%d/%m %H:%M:%S}   ·   รวม {duration}")
+            for col, value in enumerate((status, first.strftime("%d/%m/%Y"), first.strftime("%H:%M:%S"),
+                                         until, f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}")):
+                item = QTableWidgetItem(value)
+                item.setTextAlignment(Qt.AlignCenter)
+                if col == 0:
+                    item.setForeground(QColor("#00604f" if running else "#854800"))
+                    item.setBackground(QColor("#d7f2e9" if running else "#fff0cf"))
+                table.setItem(row, col, item)
+            if begin <= stamp < end:
+                selected = row
+        def update_summary():
+            rows = table.selectionModel().selectedRows()
+            if rows:
+                summary.setText(descriptions[rows[0].row()])
+        table.itemSelectionChanged.connect(update_summary)
+        if selected is None:
+            table.setFocusPolicy(Qt.ClickFocus)
+        else:
+            table.selectRow(selected)
+        close = QPushButton("ปิด")
+        close.setMinimumSize(80, 32)
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, 0, Qt.AlignRight)
+        if selected is not None:
+            QTimer.singleShot(0, lambda: table.scrollToItem(table.item(selected, 0), QAbstractItemView.PositionAtCenter))
+        dialog.exec()
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setFont(QFont(self.font().family(), 8))
-        metrics = p.fontMetrics()
-        label_width = metrics.horizontalAdvance("08:00 +1") + 6
-        row_height = metrics.height() + 3
-        left, top = max(46, label_width / 2), 10
-        width = max(1, self.width() - left - label_width / 2)
-        spacing = width / 24
-        rows = min(25, math.ceil(label_width / spacing))
-        height = max(1, self.height() - top - rows * row_height - 2)
-        values = [v for v in self.values if v is not None]
-        scale = max(values or [20]) or 1
+        fm = p.fontMetrics()
+        left, width = self.track_geometry()
+        for i, name in enumerate(self.names):
+            y = self.axis_height + self.ROW_HEIGHT * i
+            p.setPen(QColor("#173746"))
+            p.drawText(QRectF(0,y,left-4,self.TRACK_HEIGHT), Qt.AlignVCenter, fm.elidedText(name, Qt.ElideRight, left-4))
+            track = QRectF(left,y,width,self.TRACK_HEIGHT)
+            p.fillRect(track, QColor("#e2e8ec"))
+            for begin, end, running in self.intervals[name]:
+                lo = max(0, begin-self.origin)
+                hi = min(86400, end-self.origin)
+                if hi > lo:
+                    p.fillRect(QRectF(left+width*lo/86400,y,max(1,width*(hi-lo)/86400),self.TRACK_HEIGHT),
+                               QColor("#008575" if running else "white"))
+            p.setPen(QColor("#9bafb6"))
+            p.drawRect(track)
+        for h in range(25):
+            x = left + width*h/24
+            label = "08:00 +1" if h == 24 else f"{(8+h)%24:02}:00"
+            tw = fm.horizontalAdvance(label)
+            p.setPen(QColor("#365664"))
+            p.drawText(round(x - tw / 2), fm.ascent()+2, label)
+            p.drawLine(round(x), self.axis_height - 5, round(x), self.axis_height - 1)
+        if not self.names:
+            p.drawText(4, 38, "ยังไม่มีสถานี")
+        p.end()
+
+
+class HourlyPlot(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.counts = [0] * 24
+        self.display(self.counts)
+
+    def display(self, counts):
+        self.counts = list(counts)
+        fm = self.fontMetrics()
+        slot = max(fm.horizontalAdvance("00:00"), fm.horizontalAdvance(str(max(counts)))) + 8
+        self.setMinimumSize(60 + slot * 24, 105)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        fm = p.fontMetrics()
+        p.fillRect(self.rect(), QColor("white"))
+        step = max(1, math.ceil(max(self.counts) / 4))
+        limit = 4 * step
+        left = fm.horizontalAdvance(str(limit)) + 12
+        slot = (self.width() - left - 6) / 24
+        bottom = self.height() - fm.height() - 7
+        height = bottom - fm.height() - 6
         for tick in range(5):
-            y = top + height * (1 - tick / 4)
+            y = bottom - tick * height / 4
             p.setPen(QColor("#deeaed"))
-            p.drawLine(QPointF(left, y), QPointF(left + width, y))
+            p.drawLine(QPointF(left, y), QPointF(left + slot * 24, y))
             p.setPen(QColor("#365664"))
-            p.drawText(QRectF(0, y - 9, left - 5, 18), Qt.AlignRight | Qt.AlignVCenter,
-                       f"{scale * tick / 4:.3g}")
-        for hour in range(25):
-            x = left + width * hour / 24
-            p.setPen(QPen(QColor("#d4e1e5"), 1, Qt.DotLine))
-            p.drawLine(QPointF(x, top), QPointF(x, top + height))
-            p.setPen(QColor("#365664"))
-            label = "08:00 +1" if hour == 24 else f"{(8 + hour) % 24:02}:00"
-            label_y = top + height + 2 + (hour % rows) * row_height
-            p.drawText(QRectF(x - label_width / 2, label_y, label_width, row_height), Qt.AlignCenter, label)
-        for hour, value in enumerate(self.values):
-            if value is not None:
-                h = max(1, height * value / scale)
-                p.fillRect(QRectF(left + (hour + 0.15) * width / 24, top + height - h,
-                                  width * 0.7 / 24, h), QColor("#008477"))
-        if not values:
-            p.setPen(QColor("#466270"))
-            p.drawText(QRectF(left, top, width, height), Qt.AlignCenter, "ยังไม่มีข้อมูลเวลารอบในช่วงเวลานี้")
+            p.drawText(QRectF(0, y - fm.height()/2, left - 5, fm.height()),
+                       Qt.AlignRight | Qt.AlignVCenter, str(tick * step))
+        for i, count in enumerate(self.counts):
+            x = left + i * slot
+            bar_height = height * count / limit
+            y = bottom - bar_height
+            if count:
+                p.fillRect(QRectF(x + slot * 0.16, y, slot * 0.68, bar_height), QColor("#008575"))
+            p.setPen(QColor("#153846"))
+            p.drawText(QRectF(x, y - fm.height() - 2, slot, fm.height()), Qt.AlignCenter, str(count))
+            p.drawText(QRectF(x, bottom + 3, slot, fm.height()), Qt.AlignCenter, f"{(8+i)%24:02}:00")
         p.end()
 
 
@@ -971,7 +1196,19 @@ class CycleHistory(QWidget):
         self.summary = QLabel()
         layout.addWidget(self.summary)
         self.plot = HourlyPlot()
-        layout.addWidget(self.plot, 1)
+        views = QTabWidget()
+        plot_scroll = QScrollArea()
+        plot_scroll.setWidgetResizable(True)
+        plot_scroll.setFrameShape(QFrame.NoFrame)
+        plot_scroll.setWidget(self.plot)
+        views.addTab(plot_scroll, "รายชั่วโมง")
+        self.stops = QTableWidget(0, 3)
+        self.stops.setHorizontalHeaderLabels(["สถานี", "เริ่มหยุด (ประมาณ)", "กลับมาทำงาน"])
+        self.stops.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.stops.verticalHeader().hide()
+        self.stops.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        views.addTab(self.stops, "ช่วงหยุดเครื่อง")
+        layout.addWidget(views, 1)
         self.period = QLabel()
         layout.addWidget(self.period)
         self.date.dateChanged.connect(self.select_day)
@@ -1013,8 +1250,8 @@ class CycleHistory(QWidget):
         except OSError:
             self.summary.setText("อ่านประวัติไม่ได้ กำลังลองอีกครั้ง")
             self.signature = None
-            self.plot.values = [None] * 24
-            self.plot.update()
+            self.plot.display([0] * 24)
+            self.stops.setRowCount(0)
             self.period.clear()
             return
         names = sorted(set(configured) | {r["station"] for r in rows if r.get("station")})
@@ -1028,25 +1265,33 @@ class CycleHistory(QWidget):
             self.station.blockSignals(False)
             selected = self.station.currentData()
         buckets = [[] for _ in range(24)]
-        count = 0
+        counts = [0] * 24
+        stops = []
         for row in rows:
             try:
                 stamp = datetime.strptime(row["date"] + " " + row["red_now"], DFMT + " " + TFMT).astimezone(ICT)
                 if not start <= stamp < end or (selected and row.get("station") != selected):
                     continue
-                count += row["type"] in ("CYCLE", "COUNT")
+                hour = int((stamp - start).total_seconds() // 3600)
+                counts[hour] += row["type"] in ("CYCLE", "COUNT")
+                if row["type"] == "STOP":
+                    stopped = stamp - timedelta(seconds=float(row["stop_s"]))
+                    stops.append((stamp, stopped, row["station"]))
                 if row["type"] in ("CYCLE", "TIMING"):
                     # Match the Avg CT convention in station_stats.
                     seconds = float(row["cycle_s"]) / 2
                     if 0 <= seconds < float("inf"):
-                        buckets[int((stamp - start).total_seconds() // 3600)].append(seconds)
+                        buckets[hour].append(seconds)
             except (TypeError, KeyError, ValueError):
                 continue
         samples = [v for bucket in buckets for v in bucket]
         mean = f"{statistics.mean(samples):.2f}" if samples else "—"
-        self.summary.setText(f"เวลารอบเฉลี่ยรายชั่วโมง (วินาที)     ·     {count} รอบ     ·     เฉลี่ย {mean} วินาที")
-        self.plot.values = [statistics.mean(bucket) if bucket else None for bucket in buckets]
-        self.plot.update()
+        self.summary.setText(f"จำนวนครั้งรายชั่วโมง     ·     รวม {sum(counts)} ครั้ง     ·     เฉลี่ย {mean} วินาที")
+        self.plot.display(counts)
+        self.stops.setRowCount(len(stops))
+        for index, (resume, stopped, station) in enumerate(sorted(stops, reverse=True)):
+            for col, text in enumerate((station, stopped.strftime("%d/%m %H:%M:%S"), resume.strftime("%d/%m %H:%M:%S"))):
+                self.stops.setItem(index, col, QTableWidgetItem(text))
         self.period.setText(f"{start:%d/%m/%Y} 08:00  –  {end:%d/%m/%Y} 08:00 · เวลาไทย")
         self.signature = signature
 
@@ -1142,7 +1387,20 @@ class App(QWidget):
         self.chart.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.chart.setSelectionMode(QAbstractItemView.NoSelection)
         self.chart.setStyleSheet("QProgressBar{background:#eef2f6;border:0;text-align:center;color:#102033} QProgressBar::chunk{background:#7bcac0;border-radius:3px}")
-        tabs.addTab(self.chart, "กราฟเวลารอบ")
+        graph_page = QWidget()
+        graph_layout = QVBoxLayout(graph_page)
+        graph_layout.setContentsMargins(2, 2, 2, 2)
+        graph_layout.setSpacing(3)
+        graph_layout.addWidget(self.chart, 1)
+        graph_layout.addWidget(QLabel("การทำงานของสถานี (คลิกแถบเพื่อดูเวลา)  ·  เขียว = ทำงาน   ขาว = หยุด   เทา = ไม่มีข้อมูล"))
+        timeline_scroll, timeline_content = scroll_content(graph_page)
+        timeline_layout = QVBoxLayout(timeline_content)
+        timeline_layout.setContentsMargins(0, 0, 0, 0)
+        self.timeline = StationTimeline()
+        timeline_layout.addWidget(self.timeline)
+        timeline_layout.addStretch()
+        graph_layout.addWidget(timeline_scroll, 1)
+        tabs.addTab(graph_page, "กราฟเวลารอบ")
 
         self.tv = QTableWidget(0, len(self.COLS))
         self.tv.setHorizontalHeaderLabels([h for _, h in self.COLS])
@@ -1167,6 +1425,18 @@ class App(QWidget):
         self.t_draw.start(int(1000 / CFG.get("view_fps", 8)))
         self.t_ref = QTimer(self); self.t_ref.timeout.connect(self.refresh); self.t_ref.start(1000)
         self.refresh()
+
+    def show_dashboard(self):
+        screen = self.screen()
+        if (screen.geometry().width(), screen.geometry().height()) == (1920, 1080):
+            self.showFullScreen()
+            return
+        area = screen.availableGeometry()
+        if area.width() <= 1920 and area.height() <= 1080:
+            self.showMaximized()
+            return
+        self.resize(min(1920, area.width() - 16), min(1080, area.height() - 48))
+        self.show()
 
     def open_setup(self):
         if self.setup is None:
@@ -1237,6 +1507,8 @@ class App(QWidget):
         if self.history.isVisible():
             self.history.refresh()
         rows = e.summary(); self.tv.setRowCount(len(rows))
+        if self.timeline.isVisible():
+            self.timeline.refresh([r["station"] for r in rows])
         self.chart.setRowCount(max(1, len(rows)))
         if not rows:
             self.chart.removeCellWidget(0, 1)
@@ -1269,5 +1541,5 @@ if __name__ == "__main__":
     qapp = QApplication(sys.argv)
     qapp.setFont(QFont("Noto Sans Thai", 9))
     eng = Engine(); eng.start()
-    w = App(eng); w.showMaximized()
+    w = App(eng); w.show_dashboard()
     sys.exit(qapp.exec())
