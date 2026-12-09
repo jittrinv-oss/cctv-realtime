@@ -15,6 +15,7 @@ v1.1 (คงเดิม) : แสดง Live 16 ช่อง (ไม่บั�
 """
 import cv2, json, csv, os, time, threading, glob, shutil, math, statistics
 from collections import deque
+from itertools import groupby
 import numpy as np
 from datetime import datetime, timedelta, timezone
 
@@ -128,6 +129,13 @@ class Channel:
         self.m = Motion(c["on_th"], c["off_th"], c.get("min_on", 2), c.get("min_off", 4))
         self.mode = c.get("count_mode", "peak")
         self.still_s = float(c.get("still_s", DEF["still_s"]))
+        self.color_enabled = c.get("rgb_enabled", False)
+        target = c.get("rgb_target") or [0, 0, 0]
+        tol = c.get("rgb_tolerance", 30)
+        self.color_low = tuple(max(0, v - tol) for v in reversed(target))
+        self.color_high = tuple(min(255, v + tol) for v in reversed(target))
+        self.color_min = c.get("rgb_percent", 20)
+        self.color_latched = False
         self.reset_cycle()
 
     @property
@@ -135,7 +143,14 @@ class Channel:
 
     def roi_rect(self, W, H): return roi_to_px(self.c["cell"], self.c["roi"], W, H)
 
+    def reset_color(self):
+        self.color_hits = self.color_misses = 0
+        self.color_motion = self.color_pending = False
+        self.color_idle = self.color_time = self.color_wall = None
+        self.color_area = 0.0
+
     def reset_cycle(self):
+        self.reset_color()
         self.last_t = self.last_wall = self.quiet_since = None
         self.completed = False
         self.last_frame = self.paused_at = None
@@ -143,6 +158,7 @@ class Channel:
         self.m.on_cnt = self.m.off_cnt = 0
 
     def suspend(self):
+        self.reset_color()
         if self.quiet_since is None:
             self.reset_cycle()
         elif self.paused_at is None:
@@ -196,6 +212,59 @@ class Channel:
             return self.record(datetime.now(), "COUNT")
         return None
 
+    def frame_records(self, gray, bgr, t, counting, freeze):
+        motion_record = self.update(gray, t, counting, freeze)
+        if not self.color_enabled:
+            return [motion_record] if motion_record else []
+        records = []
+        if motion_record and motion_record["type"] == "STOP":
+            records.append(motion_record)
+            self.color_time = self.color_wall = None
+            self.color_pending = False
+        if not counting or freeze or bgr is None or not bgr.size:
+            return records
+        mask = cv2.inRange(bgr, self.color_low, self.color_high)
+        self.color_area = 100 * cv2.countNonZero(mask) / mask.size
+        present = self.color_area >= self.color_min
+        if present:
+            self.color_hits += 1
+            self.color_misses = 0
+            self.color_motion |= self.state == "ACTIVE"
+        else:
+            self.color_misses += 1
+            self.color_hits = 0
+            self.color_motion = False
+            if self.color_misses >= 2:
+                self.color_latched = False
+        if self.color_hits >= 2 and self.color_motion and not self.color_latched:
+            self.color_latched = True
+            self.color_pending = True
+            self.color_idle = None
+        if not self.color_pending:
+            return records
+        if self.mode == "still":
+            if self.state == "ACTIVE":
+                self.color_idle = None
+                return records
+            if self.color_idle is None:
+                self.color_idle = t
+            if t - self.color_idle < self.still_s:
+                return records
+        self.color_pending = False
+        now = datetime.now()
+        interval = t - self.color_time if self.color_time is not None else None
+        if interval is not None and interval < self.min_ct:
+            return records
+        record = dict(date=now.strftime(DFMT), station=self.name, red_prev=(self.color_wall or now).strftime(TFMT),
+                      red_now=now.strftime(TFMT), interval_s="", std_ct_s=self.std, type="COUNT",
+                      cycle_s="", over_std_s="", stop_s="")
+        if interval is not None:
+            record.update(type="CYCLE", interval_s=round(interval, 2), cycle_s=round(interval, 2),
+                          over_std_s=round(interval - self.std, 2))
+        self.color_time, self.color_wall = t, now
+        records.append(record)
+        return records
+
     def _red(self, t, idle):
         now = datetime.now()
         if self.last_t is None:
@@ -221,11 +290,11 @@ class Channel:
 
 
 class RoiTest:
-    def __init__(self, cell, roi, on_th, off_th, min_on, min_off, still_s, mode, min_ct, stop_th):
-        self.rgb = None
+    def __init__(self, cell, roi, on_th, off_th, min_on, min_off, still_s, mode, min_ct, stop_th, color=None):
+        self.rgb = self.sample_rgb = None
         self.cell, self.roi = cell, roi
         self.channel = Channel(dict(name="preview", cell=cell, roi=roi, on_th=on_th,
-                                    off_th=off_th, min_on=min_on, min_off=min_off, still_s=still_s, count_mode=mode, min_ct=min_ct, stop_th=stop_th))
+                                    off_th=off_th, min_on=min_on, min_off=min_off, still_s=still_s, count_mode=mode, min_ct=min_ct, stop_th=stop_th, **(color or {})))
         self.m = self.channel.m
         self.hist = deque(maxlen=int(CFG["roi_setup"]["history_sec"] * CFG["proc_fps"]))
         self.noise = None
@@ -245,10 +314,10 @@ class RoiTest:
     def start_idle(self, t):
         self.idle_until = t + CFG["roi_setup"]["idle_sec"]; self.idle_vals = []
 
-    def step(self, gray, t):
+    def step(self, gray, t, patch=None):
         H, W = gray.shape
         x, y, w, h = roi_to_px(self.cell, self.roi, W, H)
-        rec = self.channel.update(gray[y:y + h, x:x + w], t, True, False)
+        records = self.channel.frame_records(gray[y:y + h, x:x + w], patch, t, True, False)
         v = self.m.act; self.hist.append(v)
         if self.idle_until:
             self.idle_vals.append(v)
@@ -256,10 +325,11 @@ class RoiTest:
                 self.noise = round(max(self.idle_vals) if self.idle_vals else 0.0, 2); self.idle_until = None
         else:
             self.peak = max(self.peak, v)
-        if rec and rec["type"] in ("CYCLE", "COUNT"):
-            self.count += 1
-        if rec and rec["interval_s"] != "":
-            self.intervals.append(rec["interval_s"])
+        for rec in records:
+            if rec["type"] in ("CYCLE", "COUNT"):
+                self.count += 1
+            if rec["type"] in ("CYCLE", "TIMING"):
+                self.intervals.append(rec["interval_s"])
 
     def suggest(self):
         noise = self.noise if self.noise is not None else (float(np.percentile(self.hist, 20)) if self.hist else 0)
@@ -475,10 +545,14 @@ class Engine(threading.Thread):
                         x, y, w, h = roi_to_px(test.cell, test.roi, W, H)
                         patch = f[y:y + h, x:x + w]
                         test.rgb = tuple(round(v) for v in cv2.mean(patch)[:3][::-1]) if patch.size else None
-                        test.step(gf, t)
+                        if patch.size:
+                            cy, cx = patch.shape[0] // 2, patch.shape[1] // 2
+                            sample = patch[max(0,cy-2):cy+3, max(0,cx-2):cx+3]
+                            test.sample_rgb = tuple(round(v) for v in cv2.mean(sample)[:3][::-1])
+                        test.step(gf, t, patch)
                 for c in self.chs:
                     x, y, w, h = c.roi_rect(W, H)
-                    rec = c.update(gf[y:y + h, x:x + w], t, self.counting, self.mouse_moving)
+                    records = c.frame_records(gf[y:y + h, x:x + w], f[y:y + h, x:x + w], t, self.counting, self.mouse_moving)
                     if self.counting and not self.mouse_moving:
                         if c.state == "ACTIVE" or c.last_t is not None:
                             states[c.name] = c.quiet_since is None or t - c.quiet_since < c.stop_th
@@ -487,7 +561,7 @@ class Engine(threading.Thread):
                                 idle_since[c.name] = t
                             if t - idle_since[c.name] >= c.stop_th:
                                 states[c.name] = False
-                    if rec:
+                    for rec in records:
                         append_csv(log_path(self.today), FIELDS, rec)
                         self.records.append(rec)
                 idle_since = {c.name: idle_since[c.name] for c in self.chs
@@ -575,7 +649,7 @@ from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QShort
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
                                QListWidget, QAbstractItemView, QLineEdit, QComboBox, QGroupBox, QFrame,
-                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QScrollArea)
+                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QScrollArea, QCheckBox, QSpinBox, QColorDialog)
 
 C_G, C_R, C_O, C_B, C_GR, C_N = "#2E7D32", "#C62828", "#EF6C00", "#1565C0", "#616161", "#1F3864"
 
@@ -757,6 +831,29 @@ class RoiSetup(QDialog):
         L.addLayout(big)
         self.rgb_label = QLabel("Detect RGB · —")
         L.addWidget(self.rgb_label)
+        self.color_on = QCheckBox("ใช้สี RGB ยืนยันชิ้นงานของสถานีนี้")
+        L.addWidget(self.color_on)
+        self.target = None
+        color_row = QHBoxLayout()
+        self.target_btn = QPushButton("เลือกสี")
+        self.target_btn.clicked.connect(self.pick_color)
+        color_row.addWidget(self.target_btn)
+        sample_btn = QPushButton("เก็บสีจากกลางกรอบ")
+        sample_btn.clicked.connect(self.sample_color)
+        color_row.addWidget(sample_btn)
+        L.addLayout(color_row)
+        settings = QHBoxLayout()
+        self.tolerance = QSpinBox()
+        self.tolerance.setRange(0, 255)
+        self.coverage = QSpinBox()
+        self.coverage.setRange(1, 100)
+        self.coverage.setSuffix("%")
+        for text, widget in (("ค่าสีคลาดเคลื่อน ±", self.tolerance), ("พื้นที่สีขั้นต่ำ", self.coverage)):
+            settings.addWidget(QLabel(text))
+            settings.addWidget(widget)
+            widget.valueChanged.connect(self.color_changed)
+        self.color_on.toggled.connect(self.color_changed)
+        L.addLayout(settings)
         self.graph = Graph(); L.addWidget(self.graph)
 
         st = QHBoxLayout()
@@ -818,7 +915,36 @@ class RoiSetup(QDialog):
         if self.cell is not None:
             self.set_roi(self.cell, self.roi)
 
+    def color_settings(self):
+        return dict(rgb_enabled=self.color_on.isChecked(), rgb_target=self.target,
+                    rgb_tolerance=self.tolerance.value(), rgb_percent=self.coverage.value())
+
+    def color_changed(self, *_):
+        self.target_btn.setText("RGB " + ", ".join(map(str, self.target)) if self.target else "เลือกสีตัวอย่าง")
+        if self.cell is not None:
+            self.set_roi(self.cell, self.roi)
+
+    def pick_color(self):
+        color = QColorDialog.getColor(QColor(*(self.target or [128,128,128])), self, "เลือกสีชิ้นงาน")
+        if color.isValid():
+            self.target = [color.red(), color.green(), color.blue()]
+            self.color_changed()
+
+    def sample_color(self):
+        test = self.e.test
+        if not test or not test.sample_rgb or self.e.auto_reason or self.e.mouse_moving:
+            self._info("ต้องมีภาพสดและกรอบ ROI ก่อนเก็บสี", C_R)
+            return
+        self.target = list(test.sample_rgb)
+        self.color_changed()
+
     def _set(self, d):
+        self.cell = None
+        self.target = d.get("rgb_target")
+        self.color_on.setChecked(d.get("rgb_enabled", False))
+        self.tolerance.setValue(d.get("rgb_tolerance", 30))
+        self.coverage.setValue(d.get("rgb_percent", 20))
+        self.color_changed()
         self.station_min_ct = d.get("min_ct", DEF["min_ct"])
         self.mode.blockSignals(True)
         self.mode.setCurrentIndex(1 if d.get("count_mode") == "still" else 0)
@@ -850,7 +976,7 @@ class RoiSetup(QDialog):
     def set_roi(self, cell, roi):
         self.cell, self.roi = cell, roi
         self.e.test = RoiTest(cell, roi, self.num("on_th"), self.num("off_th"),
-                              int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"), self.mode.currentData(), self.station_min_ct, self.num("stop_th"))
+                              int(self.num("min_on")), int(self.num("min_off")), self.num("still_s"), self.mode.currentData(), self.station_min_ct, self.num("stop_th"), self.color_settings())
         self._info(f"กรอบอยู่ช่อง CH{cell:02d}  →  ③ กดวัด Noise ตอนไม่มีชิ้นงาน แล้วรอชิ้นงานผ่าน 2-3 รอบ")
 
     def idle(self):
@@ -870,6 +996,8 @@ class RoiSetup(QDialog):
         t = self.e.test; self.graph.t = t
         rgb = t.rgb if t and not self.e.auto_reason and not self.e.mouse_moving else None
         self.rgb_label.setText("Detect RGB · " + ("R {}   G {}   B {}".format(*rgb) if rgb else "—"))
+        if t and rgb and self.color_on.isChecked() and self.target:
+            self.rgb_label.setText(self.rgb_label.text() + f"   ·   พื้นที่สีตรง {t.channel.color_area:.1f}%")
         if t:
             self.v_now.setText(f"{t.m.act:.1f}")
             self.v_noise.setText("วัด..." if t.idle_until else ("-" if t.noise is None else f"{t.noise:.1f}"))
@@ -903,6 +1031,10 @@ class RoiSetup(QDialog):
               "on_th": self.num("on_th"), "off_th": self.num("off_th"),
               "min_on": int(self.num("min_on")), "min_off": int(self.num("min_off")),
               "std_ct": self.num("std_ct"), "min_ct": self.station_min_ct, "stop_th": self.num("stop_th"), "enable": True}
+        if self.color_on.isChecked() and self.target is None:
+            self._info("เลือกสีตัวอย่างก่อนเปิดใช้ RGB", C_R)
+            return
+        ch.update(self.color_settings())
         if ch["off_th"] >= ch["on_th"]:
             self._info("off ต้องน้อยกว่า on", C_R); return
         if nm != self.cb.currentText() and any(c["name"] == nm for c in CFG["channels"]):
@@ -974,7 +1106,7 @@ class StationTimeline(QWidget):
             db = sqlite3.connect(path, timeout=0.1)
             try:
                 for name, begin, end, running in db.execute(
-                    "SELECT station,start,end,running FROM activity WHERE end>=? AND start<? ORDER BY id",
+                    "SELECT station,start,end,running FROM activity WHERE end>=? AND start<? ORDER BY start,id",
                     (self.origin, self.origin + 86400)):
                     if name in self.intervals:
                         self.intervals[name].append((begin, end, running))
@@ -1025,7 +1157,7 @@ class StationTimeline(QWidget):
         summary.setStyleSheet("background:#edf3f5;color:#173746;padding:8px;font-size:15px;font-weight:bold")
         layout.addWidget(summary)
         table = QTableWidget(0, 5)
-        table.setHorizontalHeaderLabels(["สถานะ", "วันที่เริ่ม", "เวลาเริ่ม", "บันทึกถึง", "ระยะเวลา"])
+        table.setHorizontalHeaderLabels(["สถานะ", "วันที่เริ่ม", "เวลาเริ่ม", "ถึงเวลา", "เวลาที่ตรวจพบ"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         table.horizontalHeader().setMinimumSectionSize(84)
         table.verticalHeader().hide()
@@ -1042,21 +1174,40 @@ class StationTimeline(QWidget):
         layout.addWidget(table)
         selected = None
         descriptions = []
-        for begin, end, running in self.intervals[name]:
-            begin = max(begin, self.origin)
-            end = min(end, self.origin + 86400)
-            if end <= begin:
+        groups = [(state, list(parts)) for state, parts in
+                  groupby(self.intervals[name], key=lambda part: part[2])]
+        for index, (running, parts) in enumerate(groups):
+            spans = []
+            for lo, hi, _ in parts:
+                lo, hi = max(lo, self.origin), min(hi, self.origin + 86400)
+                if hi <= lo:
+                    continue
+                if spans and lo <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], hi))
+                else:
+                    spans.append((lo, hi))
+            if not spans:
                 continue
+            begin, end = spans[0][0], spans[-1][1]
+            hit = any(lo <= stamp < hi for lo, hi in spans)
+            if not running and index + 1 == len(groups):
+                if hit:
+                    since = datetime.fromtimestamp(begin, ICT)
+                    summary.setText(f"เริ่มหยุด {since:%d/%m %H:%M:%S} · รอยืนยันการกลับมาทำงาน")
+                continue
+            if not running:
+                end = groups[index + 1][1][0][0]
             row = table.rowCount()
             table.insertRow(row)
             first, last = (datetime.fromtimestamp(v, ICT) for v in (begin, end))
-            seconds = int(end - begin)
+            seconds = int(sum(hi - lo for lo, hi in spans))
             duration = " ".join(text for number, text in (
                 (seconds//3600, f"{seconds//3600} ชม."), (seconds//60%60, f"{seconds//60%60} นาที"),
                 (seconds%60, f"{seconds%60} วิ.")) if number) or "0 วิ."
             status = "ทำงาน" if running else "หยุด"
             until = last.strftime("%H:%M:%S") + (" (+1)" if first.date() != last.date() else "")
-            descriptions.append(f"{status}ตั้งแต่ {first:%d/%m %H:%M:%S}   ·   บันทึกถึง {last:%d/%m %H:%M:%S}   ·   รวม {duration}")
+            end_label = "บันทึกถึง" if running else "กลับมาทำงาน"
+            descriptions.append(f"{status}ตั้งแต่ {first:%d/%m %H:%M:%S}   ·   {end_label} {last:%d/%m %H:%M:%S}   ·   เวลาที่ตรวจพบ {duration}")
             for col, value in enumerate((status, first.strftime("%d/%m/%Y"), first.strftime("%H:%M:%S"),
                                          until, f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}")):
                 item = QTableWidgetItem(value)
@@ -1065,7 +1216,7 @@ class StationTimeline(QWidget):
                     item.setForeground(QColor("#00604f" if running else "#854800"))
                     item.setBackground(QColor("#d7f2e9" if running else "#fff0cf"))
                 table.setItem(row, col, item)
-            if begin <= stamp < end:
+            if hit:
                 selected = row
         def update_summary():
             rows = table.selectionModel().selectedRows()
