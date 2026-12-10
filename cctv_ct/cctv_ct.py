@@ -1094,26 +1094,27 @@ class StationTimeline(QWidget):
         self.origin = 0
         self.fit_tracks()
 
-    def refresh(self, names):
+    def refresh(self, names, day=None):
         import sqlite3
-        now = datetime.now(ICT)
-        start = (now - timedelta(hours=8)).replace(hour=8, minute=0, second=0, microsecond=0)
+        if day is None:
+            day = (datetime.now(ICT) - timedelta(hours=8)).date()
+        start = datetime(day.year, day.month, day.day, 8, tzinfo=ICT)
         self.origin = start.timestamp()
         self.names = names
         self.intervals = {name: [] for name in names}
         path = os.path.join(DATA, "station_activity.sqlite3")
-        if names and os.path.isfile(path):
+        if os.path.isfile(path):
             db = sqlite3.connect(path, timeout=0.1)
             try:
                 for name, begin, end, running in db.execute(
                     "SELECT station,start,end,running FROM activity WHERE end>=? AND start<? ORDER BY start,id",
                     (self.origin, self.origin + 86400)):
-                    if name in self.intervals:
-                        self.intervals[name].append((begin, end, running))
+                    self.intervals.setdefault(name, []).append((begin, end, running))
             except sqlite3.OperationalError as exc:
                 self.setToolTip(str(exc))
             finally:
                 db.close()
+        self.names = list(self.intervals)
         self.fit_tracks()
         self.update()
 
@@ -1543,7 +1544,23 @@ class App(QWidget):
         graph_layout.setContentsMargins(2, 2, 2, 2)
         graph_layout.setSpacing(3)
         graph_layout.addWidget(self.chart, 1)
-        graph_layout.addWidget(QLabel("การทำงานของสถานี (คลิกแถบเพื่อดูเวลา)  ·  เขียว = ทำงาน   ขาว = หยุด   เทา = ไม่มีข้อมูล"))
+        date_row = QHBoxLayout()
+        date_row.addWidget(QLabel("การทำงานของสถานี · วันที่เริ่มกะ"))
+        self.activity_date = QDateEdit()
+        self.activity_date.setDisplayFormat("dd/MM/yyyy")
+        self.activity_date.setCalendarPopup(True)
+        shift = (datetime.now(ICT) - timedelta(hours=8)).date()
+        self.activity_date.setMaximumDate(QDate(shift.year, shift.month, shift.day))
+        self.activity_date.setDate(self.activity_date.maximumDate())
+        date_row.addWidget(self.activity_date)
+        current_shift = QPushButton("กะปัจจุบัน")
+        date_row.addWidget(current_shift)
+        date_row.addStretch()
+        graph_layout.addLayout(date_row)
+        graph_layout.addWidget(QLabel("08:00–08:00 วันถัดไป · เขียว = ทำงาน   ขาว = หยุด   เทา = ไม่มีข้อมูล"))
+        self.follow_shift = True
+        self.activity_date.dateChanged.connect(self.select_activity_date)
+        current_shift.clicked.connect(self.current_activity_shift)
         timeline_scroll, timeline_content = scroll_content(graph_page)
         timeline_layout = QVBoxLayout(timeline_content)
         timeline_layout.setContentsMargins(0, 0, 0, 0)
@@ -1577,17 +1594,22 @@ class App(QWidget):
         self.t_ref = QTimer(self); self.t_ref.timeout.connect(self.refresh); self.t_ref.start(1000)
         self.refresh()
 
+    def select_activity_date(self):
+        self.follow_shift = False
+        self.refresh()
+
+    def current_activity_shift(self):
+        self.follow_shift = True
+        self.refresh()
+
     def show_dashboard(self):
-        screen = self.screen()
-        if (screen.geometry().width(), screen.geometry().height()) == (1920, 1080):
-            self.showFullScreen()
-            return
-        area = screen.availableGeometry()
-        if area.width() <= 1920 and area.height() <= 1080:
-            self.showMaximized()
-            return
-        self.resize(min(1920, area.width() - 16), min(1080, area.height() - 48))
-        self.show()
+        area = self.screen().availableGeometry()
+        self.resize(min(1600, int(area.width() * 0.92)),
+                    min(900, int(area.height() * 0.86)))
+        self.showNormal()
+        frame = self.frameGeometry()
+        frame.moveCenter(area.center())
+        self.move(frame.topLeft())
 
     def open_setup(self):
         if self.setup is None:
@@ -1659,7 +1681,14 @@ class App(QWidget):
             self.history.refresh()
         rows = e.summary(); self.tv.setRowCount(len(rows))
         if self.timeline.isVisible():
-            self.timeline.refresh([r["station"] for r in rows])
+            shift = (datetime.now(ICT) - timedelta(hours=8)).date()
+            current = QDate(shift.year, shift.month, shift.day)
+            self.activity_date.blockSignals(True)
+            self.activity_date.setMaximumDate(current)
+            if self.follow_shift:
+                self.activity_date.setDate(current)
+            self.activity_date.blockSignals(False)
+            self.timeline.refresh([r["station"] for r in rows], self.activity_date.date().toPython())
         self.chart.setRowCount(max(1, len(rows)))
         if not rows:
             self.chart.removeCellWidget(0, 1)
