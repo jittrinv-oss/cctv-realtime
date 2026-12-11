@@ -654,11 +654,11 @@ def export_dates(dates, station_names, std_map):
 
 # ================================================================== GUI (PySide6)
 from PySide6.QtCore import Qt, QTimer, QPointF, QDate, QTime, QDateTime, QRectF
-from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QShortcut, QKeySequence, QPolygonF
+from PySide6.QtGui import QPainterPath, QImage, QPixmap, QPainter, QPen, QColor, QFont, QShortcut, QKeySequence, QPolygonF
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
                                QListWidget, QAbstractItemView, QLineEdit, QComboBox, QGroupBox, QFrame,
-                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QDateTimeEdit, QScrollArea, QCheckBox, QSpinBox, QColorDialog)
+                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QDateTimeEdit, QStyledItemDelegate, QFileDialog, QMenu, QScrollArea, QStackedWidget, QCheckBox, QSpinBox, QColorDialog)
 
 C_G, C_R, C_O, C_B, C_GR, C_N = "#2E7D32", "#C62828", "#EF6C00", "#1565C0", "#616161", "#1F3864"
 
@@ -1462,6 +1462,771 @@ class CycleHistory(QWidget):
         self.signature = signature
 
 
+class MachineStatusBadge(QStyledItemDelegate):
+    def paint(self,painter,option,index):
+        label = index.data()
+        ink,background = {"ทำงาน":("#087050","#e0f2eb"),"หยุดทำงาน":("#96580f","#fff1dd"),
+                          "ไม่มีสัญญาณ":("#52666d","#eaf0f1")}[label]
+        text = "●  "+label
+        width = min(option.rect.width()-4,option.fontMetrics.horizontalAdvance(text)+14)
+        rect = QRectF(0,0,width,22)
+        rect.moveCenter(QPointF(option.rect.center()))
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(background))
+        painter.drawRoundedRect(rect,10,10)
+        painter.setPen(QColor(ink))
+        painter.drawText(rect,Qt.AlignCenter,text)
+        painter.restore()
+
+
+class MachineShiftTimeline(StationTimeline):
+    """One track per station across just the selected shift."""
+    COLORS = ("#179576", "#ecaa51", "#b6c7cb")
+
+    def fit_tracks(self):
+        self.setMinimumWidth(260)
+        self.setFixedHeight(28 * max(1,len(self.names)) + 24)
+
+    def display(self, names, intervals, start, finish):
+        self.origin = start
+        self.finish = finish
+        self.names = list(names)
+        self.intervals = {name: [] for name in self.names}
+        for name, lo, hi, state in intervals:
+            if name in self.intervals and lo < finish and hi > start:
+                self.intervals[name].append((max(lo,start),min(hi,finish),state))
+        self.fit_tracks()
+        self.update()
+
+    def track_geometry(self):
+        left = min(120,max([56]+[self.fontMetrics().horizontalAdvance(n)+8 for n in self.names]))
+        return left,max(1,self.width()-left-4)
+
+    def paintEvent(self,event):
+        p = QPainter(self)
+        left,width = self.track_geometry()
+        if not self.names:
+            p.drawText(self.rect(),Qt.AlignCenter,"ไม่มีสถานีในช่วงที่เลือก")
+            return
+        duration = self.finish-self.origin
+        for i,name in enumerate(self.names):
+            y = 28*i+3
+            p.setPen(QColor("#244940"))
+            p.drawText(QRectF(0,y,left-6,20),Qt.AlignLeft|Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(name,Qt.ElideRight,left-6))
+            track = QRectF(left,y,width,20)
+            path = QPainterPath()
+            path.addRoundedRect(track,4,4)
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(track,QColor(self.COLORS[2]))
+            for lo,hi,running in self.intervals[name]:
+                x = left+width*(lo-self.origin)/duration
+                p.fillRect(QRectF(x,y,width*(hi-lo)/duration,20),QColor(self.COLORS[0 if running else 1]))
+            p.restore()
+        y = 28*len(self.names)
+        for fraction,align in ((0,Qt.AlignLeft),(.5,Qt.AlignHCenter),(1,Qt.AlignRight)):
+            stamp = datetime.fromtimestamp(self.origin+duration*fraction,ICT)
+            p.drawText(QRectF(left,y,width,20),align|Qt.AlignVCenter,stamp.strftime("%H:%M"))
+
+    def mousePressEvent(self,event):
+        x,y = event.position().x(),event.position().y()-3
+        left,width = self.track_geometry()
+        row = int(y//28)
+        if event.button()==Qt.LeftButton and 0<=row<len(self.names) and y%28<20 and left<=x<left+width:
+            self.show_intervals(self.names[row],self.origin+(x-left)*(self.finish-self.origin)/width)
+
+
+class OverviewChart(QWidget):
+    def __init__(self, kind):
+        super().__init__()
+        self.kind = kind
+        self.values = []
+        self.labels = []
+        self.setMinimumSize(165, 108)
+
+    def display(self, values, labels):
+        self.values, self.labels = values, labels
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        if self.kind == "status":
+            d = min(w - 16, h - 24)
+            rect = QRectF((w-d)/2, 4, d, d)
+            colors = ["#119878", "#efad65", "#dce4e2"]
+            start = 90 * 16
+            total = sum(self.values)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(colors[-1]))
+            p.drawEllipse(rect)
+            for value, color in zip(self.values, colors):
+                span = round(5760 * value / total) if total else 0
+                p.setBrush(QColor(color))
+                p.drawPie(rect, start, -span)
+                start -= span
+            p.setBrush(QColor("white"))
+            p.drawEllipse(rect.adjusted(d*.13,d*.13,-d*.13,-d*.13))
+            p.setPen(QColor("#153d38"))
+            percent = f"{100*self.values[0]/total:.1f}%" if total else "—"
+            p.drawText(rect, Qt.AlignCenter, percent)
+            p.drawText(QRectF(0,h-20,w,20),Qt.AlignCenter,"เขียว ทำงาน  ·  ส้ม หยุด  ·  เทา ไม่มีข้อมูล")
+            return
+        left, top, bottom = 30, 10, h-22
+        width = max(1,w-left-10)
+        peak = max([v for v in self.values if v is not None]+[1])
+        for i in range(3):
+            y = bottom-(bottom-top)*i/2
+            p.setPen(QColor("#dfebe7"))
+            p.drawLine(QPointF(left,y),QPointF(w-8,y))
+            p.setPen(QColor("#536d68"))
+            p.drawText(QRectF(0,y-8,left-3,16),Qt.AlignRight|Qt.AlignVCenter,f"{peak*i/2:.0f}")
+        step = width/max(1,len(self.values))
+        label_width = max((p.fontMetrics().horizontalAdvance(t) for t in self.labels),default=36)+6
+        prev = None
+        for i,v in enumerate(self.values):
+            x = left+(i+.5)*step
+            if v is not None:
+                y = bottom-v*(bottom-top)/peak
+                if self.kind == "bars":
+                    p.fillRect(QRectF(x-step*.32,y,step*.64,bottom-y),QColor("#209a7c"))
+                else:
+                    point = QPointF(x,y)
+                    p.setPen(QPen(QColor("#128566"),2))
+                    if prev is not None:
+                        p.drawLine(prev,point)
+                    p.drawEllipse(point,2,2)
+                    prev = point
+            else:
+                prev = None
+            if i % max(1,math.ceil(label_width/step)) == 0:
+                p.setPen(QColor("#536d68"))
+                p.drawText(QRectF(max(0,min(w-label_width,x-label_width/2)),bottom+2,label_width,18),Qt.AlignCenter,self.labels[i])
+
+
+class OverviewBanner(QFrame):
+    def paintEvent(self, event):
+        from PySide6.QtGui import QLinearGradient, QPainterPath
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w,h = self.width(),self.height()
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()),12,12)
+        painter.setClipPath(clip)
+        gradient = QLinearGradient(0,0,w,0)
+        gradient.setColorAt(0,QColor("#103735"))
+        gradient.setColorAt(1,QColor("#164b42"))
+        painter.fillRect(self.rect(),gradient)
+        painter.setPen(QPen(QColor(100,180,152,30),1))
+        for i in range(12):
+            x = w*(.48+i*.05)
+            painter.drawLine(QPointF(x,0),QPointF(x,h))
+        for coords,dashed in [([(.47,.95),(.54,.95),(.58,.58),(.64,.58),(.67,.7),(.72,.7),(.77,.12),(.83,.12),(.86,.30),(.90,.30),(.94,-.08)],False),
+                              ([(.65,1),(.68,.84),(.77,.84),(.81,.57),(.87,.57),(.91,.39),(1,.39)],True)]:
+            painter.setPen(QPen(QColor("#509b82"),1.4,Qt.DashLine if dashed else Qt.SolidLine))
+            painter.drawPolyline(QPolygonF([QPointF(x*w,y*h) for x,y in coords]))
+
+
+def overview_icon(name, color="#286653"):
+    from PySide6.QtGui import QIcon
+    paths = {
+        "camera": "M3 6h12v12H3z M15 10l6-3v10l-6-3",
+        "grid": "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+        "cycle": "M20 10a8 8 0 1 0-1 7 M20 4v6h-6",
+        "clock": "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M12 7v5l4 2",
+        "target": "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z",
+        "play": "M7 4l13 8-13 8z",
+        "pause": "M8 5v14 M16 5v14",
+        "hourglass": "M5 3h14 M5 21h14 M7 3v3c0 3 3 4 5 6-2 2-5 3-5 6v3 M17 3v3c0 3-3 4-5 6 2 2 5 3 5 6v3",
+        "machine": "M3 19V9l6 3V8l6 3 1-7h4l1 15z M7 16h1 M12 16h1",
+        "trend": "M3 4v16h18 M6 15l5-6 4 3 5-7",
+        "bell": "M4 17h16l-2-3v-4a6 6 0 0 0-12 0v4z M10 20q2 3 4 0",
+        "filter": "M3 5h18 M6 10h12 M9 15h6 M11 19h2",
+        "download": "M12 3v12 M7 10l5 5 5-5 M4 16v4h16v-4",
+        "back": "M20 12H4 M10 6l-6 6 6 6",
+    }
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="48" height="48">'
+           f'<path d="{paths[name]}" fill="none" stroke="{color}" stroke-width="1.8" '
+           'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    pix = QPixmap()
+    pix.loadFromData(svg.encode(), "SVG")
+    return QIcon(pix)
+
+
+class ProductionOverview(QWidget):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.cache = None
+        self.setObjectName("production")
+        self.setStyleSheet("""
+            QWidget#production, QWidget#overviewBody {background:#f3f7f6}
+            QWidget {font-family:'Segoe UI Variable Text','Noto Sans Thai','Leelawadee UI',sans-serif;font-size:13px}
+            QLabel {color:#223f40;font-size:13px}
+            QFrame#sheet {background:white;border:1px solid #dfe9e6;border-radius:9px}
+            QLabel#strong {font-weight:600;font-size:15px}
+            QPushButton,QDateEdit,QComboBox {background:white;color:#20443d;border:1px solid #d8e5df;border-radius:6px;padding:5px}
+            QPushButton:hover {background:#e2f2eb}
+        """)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0,0,0,0)
+        outer.setSpacing(0)
+        sidebar = QFrame()
+        self.sidebar = sidebar
+        sidebar.setFixedWidth(176)
+        sidebar.setStyleSheet("QFrame{background:white} QPushButton{text-align:left;padding:8px;color:#355851;border:0} QPushButton:hover{background:#f0f6f3} QPushButton:checked{background:#dcefe6;color:#10533f;font-weight:bold}")
+        nav = QVBoxLayout(sidebar)
+        nav.setSpacing(5)
+        brand_row = QHBoxLayout()
+        camera = QLabel()
+        camera.setPixmap(overview_icon("camera","white").pixmap(18,18))
+        camera.setFixedSize(28,28)
+        camera.setAlignment(Qt.AlignCenter)
+        camera.setStyleSheet("background:#12644f;border-radius:7px")
+        brand_row.addWidget(camera)
+        brand = QLabel("CCTV Cycle Time")
+        brand.setObjectName("strong")
+        brand_row.addWidget(brand)
+        nav.addLayout(brand_row)
+        nav.addWidget(QLabel("      Production Monitor"))
+        nav.addSpacing(24)
+        nav.addWidget(QLabel("พื้นที่ทำงาน"))
+        sidebar_scroll = QScrollArea()
+        sidebar_scroll.setFrameShape(QFrame.NoFrame)
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sidebar_scroll.setWidget(sidebar)
+        self.nav_scroll = sidebar_scroll
+        outer.addWidget(sidebar_scroll)
+        scroll, content = scroll_content(self)
+        content.setObjectName("overviewBody")
+        outer.addWidget(scroll,1)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(28,12,28,16)
+        layout.setSpacing(10)
+        self.crumb = QLabel()
+        layout.addWidget(self.crumb)
+        banner = self.banner = OverviewBanner()
+        banner.setMinimumHeight(125)
+        heading = QVBoxLayout(banner)
+        heading.setContentsMargins(21,12,18,12)
+        for text,size,weight in [("PRODUCTION OVERVIEW",10,600),("CCTV Cycle Time Dashboard",28,700),
+                                 ("ติดตามภาพรวมการผลิต และเวลารอบการทำงานของทุกเครื่องจักร",12,400)]:
+            label = QLabel(text)
+            label.setStyleSheet(f"color:white;background:transparent;font-size:{size}px;font-weight:{weight}")
+            heading.addWidget(label)
+            if size == 28:
+                self.page_heading = label
+            if size == 12:
+                self.page_description = label
+        self.subtitle = QLabel()
+        self.subtitle.setStyleSheet("color:#c2ded4;background:transparent;font-size:11px")
+        heading.addWidget(self.subtitle)
+        layout.addWidget(banner)
+        def sheet():
+            panel = QFrame()
+            panel.setObjectName("sheet")
+            return panel
+        filter_card = sheet()
+        filter_card.setObjectName("filterBar")
+        icons = os.path.join(BASE, "icons").replace(os.sep, "/")
+        filter_card.setStyleSheet("""
+            QFrame#filterBar {background:#fff;border:1px solid #d9e6e3;border-radius:12px}
+            QFrame#filterBar QLabel {color:#21403e;font-size:12px}
+            QFrame#filterBar QDateEdit, QFrame#filterBar QComboBox, QPushButton#period {
+                background:white;color:#173a36;border:1px solid #d5e3df;border-radius:6px;
+                font-size:12px;padding:0px 21px 0px 9px}
+            QFrame#filterBar QDateEdit, QFrame#filterBar QComboBox {padding:0px 0px 0px 6px}
+            QFrame#filterBar QDateEdit:hover, QFrame#filterBar QComboBox:hover, QPushButton#period:hover {
+                border-color:#7fae9e;background:#fbfdfc}
+            QFrame#filterBar QDateEdit:focus, QFrame#filterBar QComboBox:focus {border-color:#25866b}
+            QDateEdit::drop-down, QComboBox::drop-down {subcontrol-origin:border;subcontrol-position:center right;
+                border:0;width:22px;background:transparent}
+            QDateEdit::down-arrow {image:url("ICON_DIR/filter-calendar.svg");width:12px;height:12px}
+            QComboBox::down-arrow {image:url("ICON_DIR/filter-chevron.svg");width:12px;height:12px}
+            QPushButton#period::menu-indicator, QPushButton#exportFilter::menu-indicator {
+                subcontrol-origin:padding;subcontrol-position:center right;right:7px;width:10px;height:10px;
+                image:url("ICON_DIR/filter-chevron.svg")}
+            QPushButton#exportFilter {background:#14644f;border:1px solid #14644f;border-radius:6px;
+                color:white;font-size:12px;font-weight:600;padding:0px 20px 0px 8px}
+            QPushButton#exportFilter:hover {background:#0e5040}
+            QPushButton#exportFilter::menu-indicator {image:url("ICON_DIR/filter-chevron-white.svg")}
+        """.replace("ICON_DIR",icons))
+        self.filter_grid = QGridLayout(filter_card)
+        self.filter_grid.setContentsMargins(10,8,10,9)
+        self.filter_grid.setHorizontalSpacing(6)
+        self.filter_grid.setVerticalSpacing(6)
+        self.first, self.last = QDateEdit(), QDateEdit()
+        today = datetime.now(ICT).date()
+        self.station = QComboBox()
+        self.station.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.station.addItem("ทุกสถานี",None)
+        self.shift = QComboBox()
+        for name, hours in (("กะเช้า (08–16)", (8,8)), ("กะบ่าย (16–00)", (16,8)),
+                            ("กะดึก (00–08)", (0,8)), ("ทุกกะ (00–24)", (0,24))):
+            self.shift.addItem(name,hours)
+        self.grouping = QComboBox()
+        self.grouping.addItems(["รายชั่วโมง","รายวัน"])
+        self.filter_label = QWidget()
+        filter_name = QHBoxLayout(self.filter_label)
+        filter_name.setContentsMargins(0,0,0,0)
+        filter_name.setSpacing(4)
+        filter_icon = QLabel()
+        filter_icon.setPixmap(overview_icon("filter").pixmap(14,14))
+        filter_name.addWidget(filter_icon)
+        filter_name.addWidget(QLabel("ตัวกรอง"))
+        self.filter_label.setFixedHeight(34)
+        self.filter_fields = []
+        for text,editor in (("วันที่เริ่ม",self.first),("วันที่สิ้นสุด",self.last),("สถานี",self.station),("กะการผลิต",self.shift),("แสดงข้อมูล",self.grouping)):
+            if isinstance(editor,QDateEdit):
+                editor.setCalendarPopup(True)
+                editor.setDisplayFormat("dd/MM/yyyy")
+                editor.setDate(QDate(today.year,today.month,today.day))
+            field = QWidget()
+            col = QVBoxLayout(field)
+            col.setContentsMargins(0,0,0,0)
+            col.setSpacing(3)
+            caption = QLabel(text)
+            caption.setBuddy(editor)
+            caption.setStyleSheet("font-weight:500;color:#28413e")
+            col.addWidget(caption)
+            editor.setFixedHeight(34)
+            editor.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
+            editor.setAccessibleName(text)
+            col.addWidget(editor)
+            self.filter_fields.append(field)
+        self.quick = QPushButton("ช่วงเวลา")
+        quick_menu = QMenu(self.quick)
+        for label,offset,days in (("วันนี้",0,1),("เมื่อวาน",1,1),("7 วันล่าสุด",0,7),("30 วันล่าสุด",0,30)):
+            quick_menu.addAction(label,lambda checked=False,o=offset,n=days:self.set_period(o,n))
+        self.quick.setMenu(quick_menu)
+        self.quick.setObjectName("period")
+        self.quick.setFixedHeight(34)
+        self.export_button = QPushButton(overview_icon("download","white"), "ส่งออก")
+        self.export_button.setObjectName("exportFilter")
+        self.export_button.setFixedHeight(34)
+        export_menu = QMenu(self.export_button)
+        export_menu.addAction("ส่งออกตารางหน้านี้ (CSV)", lambda:self.export_filtered(False))
+        export_menu.addAction("ส่งออกรายการดิบที่กรอง (CSV)", lambda:self.export_filtered(True))
+        self.export_button.setMenu(export_menu)
+        self.raw_rows = []
+        layout.addWidget(filter_card)
+        self.filter_columns = 0
+        self.arrange_filters()
+        self.sections = QStackedWidget()
+        layout.addWidget(self.sections,1)
+        # Each section scrolls independently so a wide chart cannot stretch the shared filters.
+        def section():
+            pane, body = scroll_content(self.sections)
+            self.sections.addWidget(pane)
+            area = QVBoxLayout(body)
+            area.setContentsMargins(2,4,2,4)
+            return area
+        layout = section()
+        overview_title = QLabel("ภาพรวมการผลิต")
+        overview_title.setObjectName("strong")
+        layout.addWidget(overview_title)
+        cards = QHBoxLayout()
+        self.metrics = []
+        for name,unit,sub,icon,bg,fg in [
+                ("จำนวนรอบทั้งหมด","รอบ","Total Cycle Count","cycle","#e3f5ed","#178365"),
+                ("เวลารอบเฉลี่ย","วินาที","Average Cycle Time","clock","#e7f1fa","#428bb8"),
+                ("เวลามาตรฐานเฉลี่ย","วินาที","Standard Cycle Time","target","#efe9fa","#8265ae"),
+                ("เครื่องที่กำลังทำงาน","เครื่อง","สถานะล่าสุด","play","#e3f5eb","#42966a"),
+                ("เครื่องที่หยุดทำงาน","เครื่อง","สถานะล่าสุด","pause","#fff0dd","#b58136"),
+                ("เวลาหยุดสะสม","นาที","Total Downtime","hourglass","#fceae7","#ba6558")]:
+            card = sheet()
+            box = QVBoxLayout(card)
+            box.setSpacing(2)
+            badge = QLabel()
+            badge.setPixmap(overview_icon(icon,fg).pixmap(17,17))
+            badge.setFixedSize(25,25)
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setStyleSheet(f"color:{fg};background:{bg};border-radius:6px;font-size:16px")
+            box.addWidget(badge)
+            box.addWidget(QLabel(name))
+            line = QHBoxLayout()
+            value = QLabel("—")
+            value.setStyleSheet("font-weight:600;font-size:24px;color:#163c38")
+            line.addWidget(value);line.addWidget(QLabel(unit));line.addStretch()
+            box.addLayout(line)
+            caption = QLabel(sub)
+            caption.setStyleSheet("color:#627e78;font-size:11px")
+            box.addWidget(caption)
+            self.metrics.append(value)
+            cards.addWidget(card,1)
+        layout.addLayout(cards)
+        charts = QHBoxLayout()
+        self.plots = []
+        self.chart_titles = []
+        for kind,name,description in (("bars","จำนวนรอบรายชั่วโมง","ปริมาณการผลิตในแต่ละช่วงเวลา"),("line","แนวโน้มเวลาต่อรอบ","ค่าเฉลี่ยเวลารอบการผลิต (วินาที)"),("status","สัดส่วนสถานะการทำงาน","สัดส่วนเวลาของสถานีที่เลือก")):
+            card = sheet()
+            box = QVBoxLayout(card)
+            title = QLabel(name)
+            self.chart_titles.append(title)
+            title.setObjectName("strong")
+            box.addWidget(title)
+            box.addWidget(QLabel(description))
+            plot = OverviewChart(kind)
+            box.addWidget(plot,1)
+            charts.addWidget(card,4 if kind!="status" else 3)
+            self.plots.append(plot)
+        layout.addLayout(charts,3)
+        bottom = QHBoxLayout()
+        machine_card,alert_card = sheet(),sheet()
+        left,right = QVBoxLayout(machine_card),QVBoxLayout(alert_card)
+        left.addWidget(QLabel("สถานะเครื่องจักร"))
+        self.table = app.summary_table()
+        left.addWidget(self.table)
+        right.addWidget(QLabel("แจ้งเตือนล่าสุด"))
+        self.alerts = QListWidget()
+        right.addWidget(self.alerts)
+        bottom.addWidget(machine_card,5);bottom.addWidget(alert_card,2)
+        layout.addLayout(bottom,2)
+        machines = section()
+        station_card = sheet()
+        station_box = QVBoxLayout(station_card)
+        station_heading = QLabel("สถานะรายสถานี")
+        station_heading.setObjectName("strong")
+        station_box.addWidget(station_heading)
+        station_box.addWidget(QLabel("สถานะ ณ สิ้นสุดช่วงที่เลือก · เวลารอบเป็นวินาที"))
+        self.machine_table = self.detail_table(["เครื่องจักร / สถานี","สถานะล่าสุด","จำนวนรอบ","ล่าสุด (วิ.)",
+                                               "เฉลี่ย (วิ.)","มาตรฐาน (วิ.)","ต่ำสุด / สูงสุด (วิ.)","หยุด (ครั้ง)","เวลาหยุด"])
+        self.machine_table.setItemDelegateForColumn(1,MachineStatusBadge(self.machine_table))
+        self.machine_table.horizontalHeader().setMinimumSectionSize(100)
+        self.machine_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.machine_table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeToContents)
+        self.machine_table.verticalHeader().setDefaultSectionSize(40)
+        station_box.addWidget(self.machine_table)
+        machines.addWidget(station_card)
+        track_card = sheet()
+        track_box = QVBoxLayout(track_card)
+        day_row = QHBoxLayout()
+        track_title = QLabel("ไทม์ไลน์การทำงาน")
+        track_title.setObjectName("strong")
+        day_row.addWidget(track_title)
+        day_row.addStretch()
+        self.track_day = QDateEdit()
+        self.track_day.setDisplayFormat("dd/MM/yyyy")
+        self.track_day.setCalendarPopup(True)
+        self.track_day.setDate(self.last.date())
+        self.track_day.setAccessibleName("วันที่ไทม์ไลน์")
+        day_row.addWidget(self.track_day)
+        track_box.addLayout(day_row)
+        track_box.addWidget(QLabel("ช่วงเวลาที่แต่ละสถานีทำงาน หยุด หรือไม่มีสัญญาณ"))
+        self.machine_tracks = MachineShiftTimeline()
+        track_box.addWidget(self.machine_tracks)
+        track_box.addWidget(QLabel('<span style="color:#179576">●</span> ทำงาน　'
+                                   '<span style="color:#ecaa51">●</span> หยุดทำงาน　'
+                                   '<span style="color:#8da5aa">●</span> ไม่มีสัญญาณ / ไม่มีข้อมูล'))
+        machines.addWidget(track_card)
+        machines.addStretch()
+        self.track_day.dateChanged.connect(self.refresh)
+        performance = section()
+        self.performance_plot = OverviewChart("line")
+        performance.addWidget(self.performance_plot,1)
+        self.hour_table = self.detail_table(["ชั่วโมง", "จำนวนรอบ", "Avg CT (วินาที)"])
+        performance.addWidget(self.hour_table,2)
+        status = section()
+        self.status_plot = OverviewChart("status")
+        status.addWidget(self.status_plot,1)
+        self.state_table = self.detail_table(["สถานี", "ทำงาน (นาที)", "หยุด (นาที)", "ไม่มีข้อมูล (นาที)"])
+        status.addWidget(self.state_table,2)
+        notices = section()
+        self.notice_table = self.detail_table(["สถานี", "กลับมาทำงาน (เวลาไทย)", "หยุดนาน (นาที)"])
+        notices.addWidget(self.notice_table)
+        self.nav_buttons = []
+        self.page_descriptions = ["ติดตามภาพรวมการผลิต และเวลารอบการทำงานของทุกเครื่องจักร",
+                                  "จำนวนรอบ เวลารอบ และเวลาหยุดแยกตามสถานี",
+                                  "จำนวนรอบและเวลารอบเฉลี่ยจำแนกตามชั่วโมง",
+                                  "เวลาทำงาน เวลาหยุด และช่วงที่ไม่มีข้อมูลตามสถานี",
+                                  "ประวัติช่วงหยุดที่สิ้นสุดแล้ว เรียงจากล่าสุด"]
+        for index,(icon,label) in enumerate((("grid","ภาพรวม"),("machine","สถานะเครื่องจักร"),
+                                             ("trend","วิเคราะห์ประสิทธิภาพ"),("clock","สัดส่วนสถานะ"),
+                                             ("bell","การแจ้งเตือน"))):
+            button = QPushButton(overview_icon(icon),label)
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, page=index: self.show_section(page))
+            self.nav_buttons.append(button)
+            nav.addWidget(button)
+        self.show_section(0)
+        nav.addStretch()
+        back = QPushButton(overview_icon("back"), "กลับหน้าหลัก")
+        back.clicked.connect(app.back_to_main)
+        nav.addWidget(back)
+        self.first.dateChanged.connect(lambda: self.date_changed(self.first))
+        self.last.dateChanged.connect(lambda: self.date_changed(self.last))
+        for combo in (self.station,self.shift,self.grouping):
+            combo.currentIndexChanged.connect(self.refresh)
+
+    def set_period(self, offset, days):
+        last = datetime.now(ICT).date()-timedelta(days=offset)
+        first = last-timedelta(days=days-1)
+        for editor,day in ((self.first,first),(self.last,last)):
+            editor.blockSignals(True)
+            editor.setDate(QDate(day.year,day.month,day.day))
+            editor.blockSignals(False)
+        self.refresh()
+
+    def export_filtered(self, raw):
+        self.refresh()
+        if raw:
+            headers = FIELDS
+            records = [[row.get(key,"") for key in headers] for row in self.raw_rows]
+        else:
+            table = (self.table,self.machine_table,self.hour_table,self.state_table,self.notice_table)[self.sections.currentIndex()]
+            headers = [table.horizontalHeaderItem(col).text() for col in range(table.columnCount())]
+            records = [[table.item(row,col).text() for col in range(table.columnCount())] for row in range(table.rowCount())]
+        tag = self.first.date().toString("yyyyMMdd")+"-"+self.last.date().toString("yyyyMMdd")
+        path,_ = QFileDialog.getSaveFileName(self,"ส่งออกข้อมูลที่กรอง",f"dashboard_{tag}.csv","CSV (*.csv)")
+        if path:
+            try:
+                with open(path,"w",encoding="utf-8-sig",newline="") as output:
+                    writer = csv.writer(output)
+                    writer.writerow(headers)
+                    writer.writerows(records)
+            except OSError as exc:
+                QMessageBox.warning(self,"ส่งออก CSV",str(exc))
+
+
+    def date_changed(self, changed):
+        if self.first.date() > self.last.date():
+            other = self.last if changed is self.first else self.first
+            other.blockSignals(True)
+            other.setDate(changed.date())
+            other.blockSignals(False)
+        self.refresh()
+
+    def arrange_filters(self):
+        compact = self.width() < 940
+        self.sidebar.setFixedWidth(150 if compact else 176)
+        self.nav_scroll.setFixedWidth(self.sidebar.width()+2)
+        columns = 8 if self.width() >= 1220 else (4 if self.width() >= 880 else 2)
+        if columns == self.filter_columns:
+            return
+        self.filter_columns = columns
+        widgets = [self.filter_label,*self.filter_fields,self.quick,self.export_button]
+        # Keep desktop controls compact; only the gutter before Export grows.
+        for widget,preferred in zip(widgets,(60,106,106,156,112,93,77,88)):
+            widget.setMinimumWidth(preferred if columns==8 else 0)
+            widget.setMaximumWidth(preferred if columns==8 else 16777215)
+            self.filter_grid.removeWidget(widget)
+        if getattr(self,"machine_section_active",False):
+            widgets.remove(self.filter_fields[-1])
+        for col in range(9):
+            self.filter_grid.setColumnStretch(col,0)
+        if columns == 8:
+            for col,widget in enumerate(widgets):
+                self.filter_grid.addWidget(widget,0,8 if widget is self.export_button else col,Qt.AlignBottom)
+            self.filter_grid.setColumnStretch(7,1)
+        else:
+            self.filter_grid.addWidget(self.filter_label,0,0,1,columns)
+            for i,widget in enumerate(widgets[1:]):
+                self.filter_grid.addWidget(widget,1+i//columns,i%columns,Qt.AlignBottom)
+            for col in range(columns):
+                self.filter_grid.setColumnStretch(col,1)
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if hasattr(self,"filter_columns"):
+            self.arrange_filters()
+
+    def show_section(self,index):
+        self.machine_section_active = index==1
+        self.banner.setVisible(index!=1)
+        self.filter_fields[-1].setVisible(index!=1)
+        self.filter_columns = 0
+        self.arrange_filters()
+        self.sections.setCurrentIndex(index)
+        for i,button in enumerate(self.nav_buttons):
+            button.setChecked(i==index)
+        label = self.nav_buttons[index].text()
+        self.crumb.setText(label if index==1 else "แดชบอร์ด   /   " + label)
+        self.crumb.setStyleSheet("font-size:20px;font-weight:600" if index==1 else "")
+        self.page_heading.setText(label if index else "CCTV Cycle Time Dashboard")
+        self.page_description.setText(self.page_descriptions[index])
+        self.sections.currentWidget().verticalScrollBar().setValue(0)
+
+    def detail_table(self, headers):
+        table = QTableWidget(0,len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.verticalHeader().hide()
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.setShowGrid(False)
+        return table
+
+    def detail_rows(self,table,rows):
+        table.setRowCount(len(rows))
+        for i,row in enumerate(rows):
+            for j,value in enumerate(row):
+                item = QTableWidgetItem(str(value))
+                item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(i,j,item)
+
+    def refresh(self):
+        import sqlite3
+        first, last = self.first.date().toPython(), self.last.date().toPython()
+        now = datetime.now(ICT)
+        start = datetime(first.year,first.month,first.day,tzinfo=ICT)
+        offset, length = self.shift.currentData()
+        start += timedelta(hours=offset)
+        end = datetime(last.year,last.month,last.day,tzinfo=ICT)+timedelta(hours=offset+length)
+        day_count = (last-first).days+1
+        daily = self.grouping.currentIndex()==1
+        # Cumulative seconds inside the selected shifts, used for clipping multi-day intervals.
+        def elapsed(stamp):
+            delta = min(max(stamp-start.timestamp(),0), (end-start).total_seconds())
+            days, remainder = divmod(delta,86400)
+            return days*length*3600 + min(remainder,length*3600)
+        self.chart_titles[0].setText("จำนวนรอบ"+self.grouping.currentText())
+        self.hour_table.horizontalHeaderItem(0).setText("วันที่" if daily else "ชั่วโมง")
+        self.track_day.blockSignals(True)
+        self.track_day.setDateRange(self.first.date(),self.last.date())
+        self.track_day.blockSignals(False)
+        track_day = self.track_day.date().toPython()
+        track_start = datetime(track_day.year,track_day.month,track_day.day,offset,tzinfo=ICT).timestamp()
+        selected = self.station.currentData()
+        files = [log_path(day) for day in available_dates() if start.astimezone().date() <= day <= end.astimezone().date()]
+        database = os.path.join(DATA,"station_activity.sqlite3")
+        try:
+            signature = (first,last,track_day,offset,length,daily,selected,self.app.e.counting,avg_divisors(), tuple((c["name"],c.get("std_ct"),c.get("enable",True)) for c in CFG["channels"]),
+                         [(path,os.stat(path).st_mtime_ns) for path in files+[database] if os.path.exists(path)],int(now.timestamp())//15)
+            if signature == self.cache:
+                return
+            rows = []
+            for path in sorted(files):
+                for row in read_csv(path):
+                    t = datetime.strptime(row["date"]+" "+row["red_now"],DFMT+" "+TFMT).astimezone(ICT)
+                    if start <= t < end and offset <= t.hour < offset+length:
+                        rows.append((t,row))
+            intervals = []
+            if os.path.isfile(database) and start < end:
+                with sqlite3.connect(database,timeout=.1) as db:
+                    intervals = db.execute("SELECT station,start,end,running FROM activity WHERE end>=? AND start<? ORDER BY start,id",(start.timestamp(),end.timestamp())).fetchall()
+                db.close()
+            standards = {c["name"]: c.get("std_ct",DEF["std_ct"]) for c in CFG["channels"] if c.get("enable",True)}
+            for _,row in rows:
+                standards.setdefault(row["station"],row["std_ct_s"])
+            for name,*_ in intervals:
+                standards.setdefault(name,DEF["std_ct"])
+            names = list(standards)
+            if names != [self.station.itemData(i) for i in range(1,self.station.count())]:
+                self.station.blockSignals(True)
+                self.station.clear()
+                self.station.addItem("ทุกสถานี",None)
+                for name in names: self.station.addItem(name,name)
+                self.station.setCurrentIndex(max(0,self.station.findData(selected)) if selected else 0)
+                self.station.blockSignals(False)
+                selected = self.station.currentData()
+            groups = {n:[] for n in names if not selected or n==selected}
+            counts = [0]*(day_count if daily else length)
+            samples = [[] for _ in counts]
+            divisors = avg_divisors()
+            self.raw_rows = [row for _,row in rows if row["station"] in groups]
+            for t,row in rows:
+                name = row["station"]
+                if name in groups:
+                    groups[name].append(row)
+                    bucket = (t.date()-first).days if daily else t.hour-offset
+                    counts[bucket] += row["type"] in ("CYCLE","COUNT")
+                    if row["type"] in ("CYCLE","TIMING"):
+                        samples[bucket].append(float(row["cycle_s"])/divisors.get(name,2))
+            stats = [station_stats(n,standards[n],records) for n,records in groups.items()]
+            self.app.fill_summary(self.table,stats)
+            # For completed shifts, use the last instant before the boundary.
+            cutoff = min(now.timestamp(),end.timestamp())
+            if cutoff >= start.timestamp():
+                within_day = (cutoff-start.timestamp()) % 86400
+                cutoff -= max(0,within_day-length*3600)
+            self.machine_tracks.display(groups,intervals,track_start,track_start+length*3600)
+            channel_info = {c["name"]:c for c in CFG["channels"]}
+            last_states = {}
+            for name,lo,hi,state in intervals:
+                if hi > start.timestamp() and lo < cutoff and hi >= cutoff-(20 if cutoff==now.timestamp() else 0.001):
+                    last_states[name] = state
+            machine_rows = []
+            for r in stats:
+                n = r["station"]
+                state = last_states.get(n) if cutoff>=start.timestamp() else None
+                label = "ไม่มีสัญญาณ" if state is None else ("ทำงาน" if state else "หยุดทำงาน")
+                def number(key):
+                    return "—" if r[key]=="" else f"{float(r[key]):.1f}"
+                minutes = r["stop_total_s"]/60
+                elapsed_text = f"{int(minutes//60)} ชม. {minutes%60:g} นาที" if minutes>=60 else f"{minutes:g} นาที"
+                machine_rows.append((n,label,r["n_cycle"],number("last_s"),number("avg_ct_s"),number("std_ct_s"),
+                                     number("min_ct_s")+" / "+number("max_ct_s"),r["n_stop"],elapsed_text))
+            self.detail_rows(self.machine_table,machine_rows)
+            for i,r in enumerate(stats):
+                n = r["station"]
+                meta = channel_info.get(n,{})
+                identity = self.machine_table.item(i,0)
+                identity.setTextAlignment(Qt.AlignLeft|Qt.AlignVCenter)
+                identity.setIcon(overview_icon("machine"))
+                if meta.get("display_name"):
+                    identity.setText(f"{meta['display_name']}\n{n}")
+                if r["avg_ct_s"]!="" and r["avg_ct_s"]>float(r["std_ct_s"]):
+                    self.machine_table.item(i,5).setForeground(QColor("#a55a12"))
+            self.machine_table.setMinimumHeight(min(360,50+40*max(1,len(stats))))
+            self.alerts.clear()
+            notices = []
+            for stamp,row in reversed(rows):
+                if row["type"] == "STOP" and row["station"] in groups:
+                    notices.append((row["station"],stamp.strftime("%d/%m/%Y %H:%M:%S"),f'{float(row["stop_s"])/60:.2f}'))
+                    self.alerts.addItem(f"{stamp:%d/%m %H:%M}   {row['station']}   หยุด {float(row['stop_s']):g} วินาที")
+            if not self.alerts.count():
+                self.alerts.addItem("ไม่มีช่วงหยุดในช่วงวันที่เลือก")
+            self.detail_rows(self.notice_table,notices)
+            station_seconds = {n:[0.,0.] for n in groups}
+            seconds = [0.,0.]
+            latest = {}
+            for n,lo,hi,state in intervals:
+                if n in groups:
+                    span = max(0,elapsed(min(hi,now.timestamp()))-elapsed(lo))
+                    seconds[0 if state else 1] += span
+                    station_seconds[n][0 if state else 1] += span
+                    latest[n] = (hi,state)
+            live = [state for hi,state in latest.values() if 0<=now.timestamp()-hi<=20 and self.app.e.counting and start <= now < end and offset <= now.hour < offset+length]
+            flat = [v for hour in samples for v in hour]
+            duration = elapsed(now.timestamp())*len(groups)
+            values = [f"{sum(counts):,}", f"{statistics.mean(flat):.1f}" if flat else "—",
+                      f"{statistics.mean(float(standards[n]) for n in groups):.1f}" if groups else "—",
+                      live.count(1),live.count(0),f"{sum(r['stop_total_s'] for r in stats)/60:g}"]
+            labels = ([(first+timedelta(days=i)).strftime("%d/%m/%Y") for i in range(day_count)] if daily
+                      else [f"{i:02}:00" for i in range(offset,offset+length)])
+            active_hours = [hour for hour in range(len(labels)) if counts[hour] or samples[hour]]
+            visible = slice(active_hours[0],active_hours[-1]+1) if active_hours else slice(None)
+            self.plots[0].display(counts[visible],labels[visible])
+            self.plots[1].display([statistics.mean(h) if h else None for h in samples[visible]],labels[visible])
+            self.plots[2].display(seconds+[max(0,duration-sum(seconds))],[])
+            self.performance_plot.display(self.plots[1].values,self.plots[1].labels)
+            self.status_plot.display(self.plots[2].values,[])
+            self.detail_rows(self.hour_table,[(labels[h],counts[h],f"{statistics.mean(samples[h]):.2f}" if samples[h] else "—")
+                                              for h in range(len(labels))])
+            period = elapsed(now.timestamp())
+            self.detail_rows(self.state_table,[(n,f"{on/60:.1f}",f"{off/60:.1f}",f"{max(0,period-on-off)/60:.1f}")
+                                              for n,(on,off) in station_seconds.items()])
+            for widget,value in zip(self.metrics,values): widget.setText(str(value))
+            self.subtitle.setText(f"{self.shift.currentText()}   ·   {first:%d/%m/%Y} – {last:%d/%m/%Y}   ·   เวลาไทย" if first<=last else "กรุณาเลือกวันที่สิ้นสุดหลังวันที่เริ่ม")
+            self.cache = signature
+        except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,csv.Error):
+            self.subtitle.setText("อ่านข้อมูลไม่ได้ กรุณาตรวจสอบไฟล์บันทึก")
+            for widget in self.metrics: widget.setText("—")
+            for plot in [*self.plots,self.performance_plot,self.status_plot]: plot.display([],[])
+            for table in (self.table,self.machine_table,self.hour_table,self.state_table,self.notice_table):
+                table.setRowCount(0)
+            self.alerts.clear()
+            self.raw_rows = []
+            self.machine_tracks.display([],[],track_start,track_start+length*3600)
+            self.cache = None
+
+
 class App(QWidget):
     COLS = (("station", "St."), ("last_s", "Last"), ("avg_ct_s", "Avg CT"), ("std_ct_s", "Std"),
             ("n_cycle", "N"), ("n_stop", "Stop"), ("stop_total_min", "Stop min"))
@@ -1481,7 +2246,13 @@ class App(QWidget):
             QTableWidget { background:white; color:#203944; alternate-background-color:#f3f7f8; border:0; }
             QHeaderView::section { background:#f2f7f8; color:#324c59; padding:4px; border:0; }
         """)
-        L = QVBoxLayout(self)
+        shell = QVBoxLayout(self)
+        shell.setContentsMargins(0,0,0,0)
+        self.pages = QStackedWidget()
+        shell.addWidget(self.pages)
+        self.main_page = QWidget()
+        self.pages.addWidget(self.main_page)
+        L = QVBoxLayout(self.main_page)
         L.setContentsMargins(6, 4, 6, 8)
         L.setSpacing(6)
         header = QHBoxLayout()
@@ -1519,6 +2290,7 @@ class App(QWidget):
             ("รีเซ็ต", "#ca2843", "white", self.e.user_reset),
             ("พักการนับ", "#ffb524", "#382200", self.e.user_pause),
             ("เริ่มนับ", "#008046", "white", self.e.user_start),
+            ("Dashboard", "#175777", "white", self.open_overview),
         ]
         for label, background, foreground, callback in actions:
             button = QPushButton(label)
@@ -1624,11 +2396,27 @@ class App(QWidget):
         self.msg.setStyleSheet("color:#007668;font-size:14px")
         self.msg.hide()
         panel.addWidget(self.msg)
-        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.close)
+        self.overview = ProductionOverview(self)
+        self.pages.addWidget(self.overview)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.escape_page)
         self.t_draw = QTimer(self); self.t_draw.timeout.connect(self.draw)
         self.t_draw.start(int(1000 / CFG.get("view_fps", 8)))
         self.t_ref = QTimer(self); self.t_ref.timeout.connect(self.refresh); self.t_ref.start(1000)
         self.refresh()
+
+    def open_overview(self):
+        self.pages.setCurrentWidget(self.overview)
+        self.overview.refresh()
+
+    def back_to_main(self):
+        self.pages.setCurrentWidget(self.main_page)
+        self.refresh()
+
+    def escape_page(self):
+        if self.pages.currentWidget() == self.overview:
+            self.back_to_main()
+        else:
+            self.close()
 
     def summary_table(self):
         table = QTableWidget(0, len(self.COLS))
@@ -1765,6 +2553,9 @@ class App(QWidget):
 
     def refresh(self):
         if self.isMinimized(): return
+        if self.pages.currentWidget() == self.overview:
+            self.overview.refresh()
+            return
         e = self.e
         if e.setup:
             self._status("■ ROI SETUP  (หยุดนับจริงชั่วคราว)", C_O)
