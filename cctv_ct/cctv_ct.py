@@ -470,7 +470,10 @@ class Engine(threading.Thread):
         with self.lock:
             remaining = [c for c in CFG["channels"] if c["name"] != name]
             retired = sorted(set(CFG.get("retired_names", [])) | {name})
-            save_cfg(dict(CFG, channels=remaining, retired_names=retired))
+            archived = dict(CFG.get("retired_avg_divisors", {}))
+            archived[name] = avg_divisors().get(name, 2)
+            save_cfg(dict(CFG, channels=remaining, retired_names=retired, retired_avg_divisors=archived))
+            CFG["retired_avg_divisors"] = archived
             CFG["retired_names"] = retired
             self.used_names.add(name)
             CFG["channels"] = remaining
@@ -573,6 +576,12 @@ class Engine(threading.Thread):
         return [station_stats(c.name, c.std, [r for r in recs if r["station"] == c.name]) for c in chs]
 
 
+def avg_divisors():
+    divisors = dict(CFG.get("retired_avg_divisors", {}))
+    divisors.update({c["name"]: 2 if c.get("avg_divide_by_two", True) else 1 for c in CFG["channels"]})
+    return divisors
+
+
 def station_stats(name, std, rows):
     cy = [float(r["cycle_s"]) for r in rows if r["type"] in ("CYCLE", "TIMING")]
     st = [float(r["interval_s"]) for r in rows if r["type"] == "STOP"]
@@ -581,7 +590,7 @@ def station_stats(name, std, rows):
     run_t = sum(cy) + sum(st)
     return {"station": name, "std_ct_s": std, "n_cycle": sum(r["type"] in ("CYCLE", "COUNT") for r in rows),
             "last_s": cy[-1] if cy else "",
-            "avg_ct_s": round(statistics.mean(cy) / 2, 2) if cy else "",
+            "avg_ct_s": round(statistics.mean(cy) / avg_divisors().get(name, 2), 2) if cy else "",
             "min_ct_s": min(cy) if cy else "", "max_ct_s": max(cy) if cy else "",
             "sd_ct_s": round(statistics.stdev(cy), 2) if len(cy) > 1 else "",
             "n_stop": len(stops), "stop_total_s": round(loss, 1), "stop_total_min": round(loss / 60, 1),
@@ -644,12 +653,12 @@ def export_dates(dates, station_names, std_map):
 
 
 # ================================================================== GUI (PySide6)
-from PySide6.QtCore import Qt, QTimer, QPointF, QDate, QRectF
+from PySide6.QtCore import Qt, QTimer, QPointF, QDate, QTime, QDateTime, QRectF
 from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont, QShortcut, QKeySequence, QPolygonF
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
                                QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
                                QListWidget, QAbstractItemView, QLineEdit, QComboBox, QGroupBox, QFrame,
-                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QScrollArea, QCheckBox, QSpinBox, QColorDialog)
+                               QSizePolicy, QTabWidget, QProgressBar, QMessageBox, QDateEdit, QDateTimeEdit, QScrollArea, QCheckBox, QSpinBox, QColorDialog)
 
 C_G, C_R, C_O, C_B, C_GR, C_N = "#2E7D32", "#C62828", "#EF6C00", "#1565C0", "#616161", "#1F3864"
 
@@ -867,6 +876,8 @@ class RoiSetup(QDialog):
         self.mode.addItem("นับเมื่อนิ่งครบเวลา", "still")
         modes.addWidget(self.mode)
         L.addLayout(modes)
+        self.avg_half = QCheckBox("หาร Avg CT ของสถานีนี้ด้วย 2")
+        L.addWidget(self.avg_half)
         gb = QGroupBox("Threshold (ใช้ทดสอบทันทีเมื่อแก้)"); g = QGridLayout(gb); self.ent = {}
         for i, (k, lab) in enumerate((("on_th", "on (แดง) >"), ("off_th", "off (เขียว) <"),
                                       ("min_on", "min_on เฟรม"), ("min_off", "min_off เฟรม"),
@@ -939,6 +950,7 @@ class RoiSetup(QDialog):
         self.color_changed()
 
     def _set(self, d):
+        self.avg_half.setChecked(d.get("avg_divide_by_two", True))
         self.cell = None
         self.target = d.get("rgb_target")
         self.color_on.setChecked(d.get("rgb_enabled", False))
@@ -1034,6 +1046,7 @@ class RoiSetup(QDialog):
         if self.color_on.isChecked() and self.target is None:
             self._info("เลือกสีตัวอย่างก่อนเปิดใช้ RGB", C_R)
             return
+        ch["avg_divide_by_two"] = self.avg_half.isChecked()
         ch.update(self.color_settings())
         if ch["off_th"] >= ch["on_th"]:
             self._info("off ต้องน้อยกว่า on", C_R); return
@@ -1395,7 +1408,8 @@ class CycleHistory(QWidget):
             stamps = [os.stat(path) if os.path.exists(path) else None for path in paths]
             configured = tuple(c["name"] for c in CFG["channels"])
             selected = self.station.currentData()
-            signature = (day, selected, configured, [(st.st_size, st.st_mtime_ns) if st else None for st in stamps])
+            divisors = avg_divisors()
+            signature = (day, selected, configured, divisors, [(st.st_size, st.st_mtime_ns) if st else None for st in stamps])
             if signature == self.signature:
                 return
             rows = [row for path in paths for row in read_csv(path)]
@@ -1431,7 +1445,7 @@ class CycleHistory(QWidget):
                     stops.append((stamp, stopped, row["station"]))
                 if row["type"] in ("CYCLE", "TIMING"):
                     # Match the Avg CT convention in station_stats.
-                    seconds = float(row["cycle_s"]) / 2
+                    seconds = float(row["cycle_s"]) / divisors.get(row["station"], 2)
                     if 0 <= seconds < float("inf"):
                         buckets[hour].append(seconds)
             except (TypeError, KeyError, ValueError):
@@ -1570,16 +1584,38 @@ class App(QWidget):
         graph_layout.addWidget(timeline_scroll, 1)
         tabs.addTab(graph_page, "กราฟเวลารอบ")
 
-        self.tv = QTableWidget(0, len(self.COLS))
-        self.tv.setHorizontalHeaderLabels([h for _, h in self.COLS])
-        self.tv.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tv.verticalHeader().setVisible(False); self.tv.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.tv.setSelectionMode(QAbstractItemView.NoSelection)
-        for table in (self.tv, self.chart):
-            table.setShowGrid(False)
-            table.setAlternatingRowColors(True)
-        self.tv.verticalHeader().setDefaultSectionSize(34)
-        tabs.addTab(self.tv, "ตารางข้อมูล")
+        data_page = QWidget()
+        data_layout = QVBoxLayout(data_page)
+        data_layout.setContentsMargins(3, 3, 3, 3)
+        data_layout.setSpacing(3)
+        data_layout.addWidget(QLabel("สรุปปัจจุบัน"))
+        self.tv = self.summary_table()
+        data_layout.addWidget(self.tv, 1)
+        data_layout.addWidget(QLabel("สรุปตามช่วงวันที่และเวลา (เวลาไทย)"))
+        controls = QHBoxLayout()
+        self.range_start = QDateTimeEdit()
+        self.range_end = QDateTimeEdit()
+        shift = (datetime.now(ICT) - timedelta(hours=8)).date()
+        for label, editor, day in (("ตั้งแต่", self.range_start, shift),
+                                   ("ถึง", self.range_end, shift + timedelta(days=1))):
+            editor.setCalendarPopup(True)
+            editor.setDisplayFormat("dd/MM/yyyy HH:mm:ss")
+            editor.setDateTime(QDateTime(QDate(day.year, day.month, day.day), QTime(8, 0)))
+            controls.addWidget(QLabel(label))
+            controls.addWidget(editor)
+        apply_range = QPushButton("แสดงข้อมูล")
+        apply_range.clicked.connect(self.load_range)
+        controls.addWidget(apply_range)
+        controls.addStretch()
+        data_layout.addLayout(controls)
+        self.range_status = QLabel("เลือกช่วงเวลาแล้วกดแสดงข้อมูล")
+        self.range_status.setWordWrap(True)
+        data_layout.addWidget(self.range_status)
+        self.range_table = self.summary_table()
+        data_layout.addWidget(self.range_table, 1)
+        self.chart.setShowGrid(False)
+        self.chart.setAlternatingRowColors(True)
+        tabs.addTab(data_page, "ตารางข้อมูล")
         self.history = CycleHistory()
         tabs.addTab(self.history, "ประวัติเวลารอบ")
         tabs.setCurrentWidget(self.history)
@@ -1593,6 +1629,68 @@ class App(QWidget):
         self.t_draw.start(int(1000 / CFG.get("view_fps", 8)))
         self.t_ref = QTimer(self); self.t_ref.timeout.connect(self.refresh); self.t_ref.start(1000)
         self.refresh()
+
+    def summary_table(self):
+        table = QTableWidget(0, len(self.COLS))
+        table.setHorizontalHeaderLabels([label for _, label in self.COLS])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(34)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.NoSelection)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.setMinimumHeight(75)
+        return table
+
+    def fill_summary(self, table, rows):
+        table.setRowCount(len(rows))
+        for row, stats in enumerate(rows):
+            bg = QColor("#FCE4D6") if stats["n_stop"] else QColor("white")
+            for col, (key, _) in enumerate(self.COLS):
+                item = QTableWidgetItem(str(stats[key]))
+                item.setTextAlignment(Qt.AlignCenter)
+                item.setBackground(bg)
+                if col == 0:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                table.setItem(row, col, item)
+
+    def load_range(self):
+        start, end = (editor.dateTime().toPython().replace(tzinfo=ICT)
+                      for editor in (self.range_start, self.range_end))
+        self.range_table.setRowCount(0)
+        if end < start:
+            self.range_status.setText("กรุณาเลือกเวลาสิ้นสุดตั้งแต่เวลาเริ่มต้นเป็นต้นไป")
+            return
+        grouped = {}
+        standards = {c["name"]: c.get("std_ct", DEF["std_ct"]) for c in CFG["channels"]}
+        skipped = 0
+        try:
+            first_day, last_day = start.astimezone().date(), end.astimezone().date()
+            for day in sorted(available_dates()):
+                if not first_day <= day <= last_day:
+                    continue
+                for row in read_csv(log_path(day)):
+                    try:
+                        stamp = datetime.strptime(row["date"] + " " + row["red_now"], DFMT + " " + TFMT).astimezone(ICT)
+                    except (TypeError, KeyError, ValueError):
+                        skipped += 1
+                        continue
+                    if start <= stamp <= end:
+                        name = row["station"]
+                        standards.setdefault(name, row["std_ct_s"])
+                        grouped.setdefault(name, []).append(row)
+            rows = [station_stats(name, standards[name], records) for name, records in grouped.items()]
+        except (OSError, ValueError, KeyError, TypeError, csv.Error):
+            self.range_status.setText("อ่านข้อมูลช่วงที่เลือกไม่ได้ โปรดตรวจสอบไฟล์บันทึก")
+            return
+        self.fill_summary(self.range_table, rows)
+        result = f"{len(rows)} สถานี" if rows else "ไม่มีข้อมูลในช่วงนี้"
+        if skipped:
+            result += f" · ข้าม {skipped} รายการที่อ่านเวลาไม่ได้"
+        self.range_status.setText(f"{start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S} · {result}")
 
     def select_activity_date(self):
         self.follow_shift = False
@@ -1679,7 +1777,8 @@ class App(QWidget):
             self._status(f"พักการนับ  ·  {hint}", C_R)
         if self.history.isVisible():
             self.history.refresh()
-        rows = e.summary(); self.tv.setRowCount(len(rows))
+        rows = e.summary()
+        self.fill_summary(self.tv, rows)
         if self.timeline.isVisible():
             shift = (datetime.now(ICT) - timedelta(hours=8)).date()
             current = QDate(shift.year, shift.month, shift.day)
@@ -1705,11 +1804,6 @@ class App(QWidget):
             average = s["avg_ct_s"]
             bar.setValue(round(1000 * (average or 0) / peak) if peak else 0)
             bar.setFormat(f"{average:.2f} s" if average != "" else "รอข้อมูล")
-            bg = QColor("#FCE4D6") if s["n_stop"] else QColor("white")
-            for c, (k, _) in enumerate(self.COLS):
-                it = QTableWidgetItem(str(s[k])); it.setTextAlignment(Qt.AlignCenter); it.setBackground(bg)
-                if c == 0: f = it.font(); f.setBold(True); it.setFont(f)
-                self.tv.setItem(r, c, it)
 
     def closeEvent(self, ev):
         if self.setup: self.setup.close()
