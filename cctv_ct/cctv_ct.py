@@ -393,6 +393,7 @@ class Engine(threading.Thread):
             with open(path, newline="", encoding="utf-8-sig") as fp:
                 self.used_names.update(row["station"] for row in csv.DictReader(fp))
         self.manual_run = True; self.auto_reason = ""; self.setup = False
+        self.grid_mismatch = False
         self.mouse_moving = False; self.view = None; self.test = None
         m, g = CFG["mouse"], CFG["grid"]
         self.cursor = cv2.imread(P(m["template"]), 0) if m["enable"] else None
@@ -515,6 +516,7 @@ class Engine(threading.Thread):
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             ok, f = cap.read(); t = time.monotonic()
             if not ok:
+                self.grid_mismatch = False
                 idle_since.clear()
                 activity.observe(time.time(), {})
                 self.set_auto("NO SIGNAL"); cap.release(); cap = None; time.sleep(1); continue
@@ -527,10 +529,12 @@ class Engine(threading.Thread):
             self.view = cv2.resize(f, (vw, int(vw * f.shape[0] / f.shape[1])))
             gf = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
             g = cv2.resize(gf, None, fx=sc, fy=sc)
-            if g.mean() < 5 or not self.grid_ok(g):
+            no_signal = g.mean() < 5
+            self.grid_mismatch = not no_signal and not self.grid_ok(g)
+            if no_signal or self.grid_mismatch:
                 idle_since.clear()
                 activity.observe(time.time(), {})
-                self.set_auto("NO SIGNAL" if g.mean() < 5 else "GRID")
+                self.set_auto("NO SIGNAL" if no_signal else "GRID")
                 continue
             if self.auto_reason in ("GRID", "NO SIGNAL") and CFG["grid"]["auto_resume"]: self.set_auto("")
             if self.mouse_update(g, t) and self.auto_reason != "MOUSE": self.set_auto("MOUSE")
@@ -2402,7 +2406,34 @@ class App(QWidget):
         self.t_draw = QTimer(self); self.t_draw.timeout.connect(self.draw)
         self.t_draw.start(int(1000 / CFG.get("view_fps", 8)))
         self.t_ref = QTimer(self); self.t_ref.timeout.connect(self.refresh); self.t_ref.start(1000)
+        self.grid_warning = QLabel("กรุณาเปลี่ยนกลับไปจอเดิม", self)
+        self.grid_warning.setAlignment(Qt.AlignCenter)
+        self.grid_warning.setWordWrap(True)
+        self.grid_warning.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.grid_warning.hide()
+        self.warning_bright = False
+        self.t_warning = QTimer(self)
+        self.t_warning.timeout.connect(self.update_grid_warning)
+        self.t_warning.start(500)
         self.refresh()
+
+    def update_grid_warning(self):
+        if not self.e.grid_mismatch:
+            self.grid_warning.hide()
+            self.warning_bright = False
+            return
+        self.warning_bright = not self.warning_bright
+        background = "#c62828" if self.warning_bright else "#651515"
+        font_size = max(20, min(56, self.width() // 24))
+        self.grid_warning.setStyleSheet(
+            f"background:{background};color:white;font-size:{font_size}px;"
+            "font-weight:bold;border:5px solid #ffcc00;border-radius:16px;padding:24px")
+        width = max(1, self.width() - 40)
+        height = min(240, self.height())
+        self.grid_warning.setGeometry((self.width() - width) // 2,
+                                      (self.height() - height) // 2, width, height)
+        self.grid_warning.show()
+        self.grid_warning.raise_()
 
     def open_overview(self):
         self.pages.setCurrentWidget(self.overview)
